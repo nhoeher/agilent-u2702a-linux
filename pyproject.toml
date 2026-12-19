@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "u2702a-scope"
+version = "0.1.0"
+description = "Linux GUI for the Agilent/Keysight U2701A/U2702A USB modular oscilloscope"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.5",
+    "pyqtgraph>=0.13.7",
+    "pyusb>=1.2",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "pytest-qt>=4.2"]
+
+[project.scripts]
+u2702a-probe = "u2702a.probe:main"
+
+[project.gui-scripts]
+u2702a-scope = "u2702a.gui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"u2702a.gui" = ["icons/*.svg"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["hw: requires a real U2702A (set U2702A_HW=1)"]

@@ -1,0 +1,16 @@
+# Agilent/Keysight U2701A / U2702A USB modular oscilloscope
+#
+#   0957:2818  boot / "firmware update" mode (state after power-up)
+#   0957:2918  USBTMC-USB488 mode (after the software mode switch)
+#
+# Grants the logged-in desktop user access via systemd-logind (uaccess).
+# NOTE: must sort before 73-seat-late.rules, otherwise uaccess has no effect.
+# Install:
+#   sudo install -m644 udev/70-agilent-u2702a.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+# then replug the scope.
+
+SUBSYSTEM=="usb", ATTR{idVendor}=="0957", ATTR{idProduct}=="2818", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0957", ATTR{idProduct}=="2918", MODE="0660", TAG+="uaccess"
+# Kernel usbtmc character device (only relevant if the app is not used)
+SUBSYSTEM=="usbmisc", KERNEL=="usbtmc*", ATTRS{idVendor}=="0957", ATTRS{idProduct}=="2918", MODE="0660", TAG+="uaccess"

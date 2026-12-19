@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=U2702A Scope
+GenericName=Oscilloscope
+Comment=Agilent/Keysight U2701A/U2702A USB oscilloscope
+Exec=u2702a-scope
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Science;Electronics;Engineering;
+Keywords=oscilloscope;scope;agilent;keysight;usb;
