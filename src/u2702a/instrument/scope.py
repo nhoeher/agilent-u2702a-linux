@@ -11,12 +11,26 @@ import logging
 import time
 from collections.abc import Callable
 
+import numpy as np
+
 from . import tables
 from .model import (
+    SLOPE_RISING,
+    SRC_CH1,
+    SRC_CH2,
     SRC_EXT,
+    DeepRecord,
     ScopeConfig,
 )
-from .waveform import NotReady, build_frame
+from .waveform import (
+    CODE_CENTER,
+    CODES_PER_DIV,
+    STATUS_AUTO_BIT,
+    NotReady,
+    align_deep_to_display,
+    build_frame,
+    find_crossing_near,
+)
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +77,10 @@ class ScopeBase:
 
     def fetch(self):
         """Return a new :class:`Frame`, or ``None`` if none is available yet."""
+        raise NotImplementedError
+
+    def fetch_deep(self, channels=None, progress=None):
+        """Download the deep acquisition memory (scope must be stopped). Returns a DeepRecord."""
         raise NotImplementedError
 
 
@@ -133,6 +151,7 @@ class U2702A(ScopeBase):
         self._timeout_ms = timeout_ms
         self.tmc = None
         self._applied: ScopeConfig | None = None
+        self._last_cmd = "stop"
 
     # -- lifecycle --
 
@@ -227,12 +246,88 @@ class U2702A(ScopeBase):
 
     def run(self) -> None:
         self._write(":RUN")
+        self._last_cmd = "run"
 
     def stop(self) -> None:
         self._write(":STOP")
+        self._last_cmd = "stop"
 
     def single(self) -> None:
         self._write(":SINGLE")
+        self._last_cmd = "single"
+
+    def fetch_deep(self, channels=None, progress=None) -> DeepRecord:
+        """Download the deep memory with ``:WAVEFORM:RECALL? CHANn,16M|32M``.
+
+        16 Mi samples after :STOP, 32 Mi after :SINGLE (the instrument ignores
+        other sizes). The record is continuous at ``tables.deep_sample_rate``
+        with the trigger near its centre (shifted by the trigger delay; the exact
+        position is recovered from the display record and the trigger edge). The
+        transfer runs at ~3.5 MB/s, i.e. ~5 s (16M) / ~10 s (32M) per channel.
+        """
+        from ..transport.usbtmc import parse_ieee_block
+
+        single = self._last_cmd == "single"
+        n_total = tables.DEEP_POINTS_SINGLE if single else tables.DEEP_POINTS_STOP
+        size = "32M" if single else "16M"
+        if not single:
+            # the scope may still be filling its memory right after :STOP
+            t_end = time.monotonic() + 30
+            while self.tmc.query(":WAVEFORM:TRIGGER?").strip() == "1" and time.monotonic() < t_end:
+                time.sleep(0.05)
+        cfg = self.config.copy()
+        chans = channels or cfg.enabled_channels() or [1]
+        trim = tables.DEEP_TRIM
+        # The display record of the same acquisition is our time reference
+        # (the deep record's trigger is near, but not always at, its centre).
+        display = self._last_display_record(cfg)
+        raw: dict[int, np.ndarray] = {}
+        status = 0
+        for k, n in enumerate(chans):
+            self._write(f":WAVEFORM:RECALL? CHAN{n},{size}")
+            cb = None
+            if progress:
+                cb = lambda got, tot, k=k: progress(k * n_total + got, len(chans) * n_total)
+            data = self.tmc.read_raw(max_size=n_total + 64, timeout_ms=120_000, progress=cb)
+            payload = parse_ieee_block(data)
+            if len(payload) < n_total + 2:
+                raise ScopeError(f"short deep-memory record ({len(payload)} bytes)")
+            status = payload[0] | payload[1] << 8
+            raw[n] = np.frombuffer(payload, dtype=np.uint8, count=n_total, offset=2)[trim:-trim].copy()
+        fs = tables.deep_sample_rate(cfg.timebase.scale, n_total)
+        t0 = (trim - n_total / 2) / fs + cfg.timebase.position
+        idx, aligned = locate_deep_trigger(raw, cfg, fs, -t0 * fs, display, status)
+        if idx is not None:
+            t0 = -idx / fs
+        else:
+            log.info("deep memory: trigger position not refined (using the nominal centre)")
+        return DeepRecord(
+            raw=raw,
+            scale={n: cfg.ch(n).scale for n in chans},
+            offset={n: cfg.ch(n).offset for n in chans},
+            sample_rate=fs,
+            t0=t0,
+            config=cfg,
+            timestamp=time.time(),
+            single=single,
+            status=status,
+            trigger_aligned=aligned,
+        )
+
+    def _last_display_record(self, cfg: ScopeConfig):
+        """The display record of the last acquisition (WAV:DATA? while stopped)."""
+        for _ in range(20):
+            try:
+                payload = self.tmc.query_block("WAV:DATA?", max_size=WAV_MAX_SIZE, timeout_ms=2000)
+            except Exception:  # noqa: BLE001
+                return None
+            if len(payload) > 2:
+                try:
+                    return build_frame(payload, cfg)
+                except ValueError:
+                    return None
+            time.sleep(0.02)
+        return None
 
     def fetch(self):
         payload = self.tmc.query_block("WAV:DATA?", max_size=WAV_MAX_SIZE, timeout_ms=3000)
@@ -240,3 +335,38 @@ class U2702A(ScopeBase):
             return build_frame(payload, self.config, time.time())
         except NotReady:
             return None
+
+
+def locate_deep_trigger(raw: dict, cfg: ScopeConfig, fs: float, expected: float, display, status: int):
+    """Best estimate of the deep-record index of the trigger point.
+
+    1. coarse: match the display record of the same acquisition (if the deep
+       record is oversampled relative to it);
+    2. fine: snap to the trigger-level crossing of the trigger source channel.
+    Returns (index or None, refined: bool).
+    """
+    src = {SRC_CH1: 1, SRC_CH2: 2}.get(cfg.trigger.source)
+    est, refined = expected, False
+    if display is not None:
+        n = src if src in raw and src in display.raw else next((c for c in raw if c in display.raw), None)
+        if n is not None:
+            factor = fs * display.sample_interval
+            n_en = max(1, len(cfg.enabled_channels()))
+            disp_ti = tables.trigger_index(cfg.timebase.scale, n_en) - cfg.timebase.position / display.sample_interval
+            got = align_deep_to_display(raw[n], display.raw[n], factor, disp_ti, expected)
+            if got is not None:
+                est, refined = got, True
+                window = 2.5 * factor
+            else:
+                window = 16
+        else:
+            window = 16
+    else:
+        window = 16
+    if src in raw and not status & STATUS_AUTO_BIT:
+        ch = cfg.ch(src)
+        level_code = (cfg.trigger.level - ch.offset) / ch.scale * CODES_PER_DIV + CODE_CENTER
+        x = find_crossing_near(raw[src], est, max(window, 16), level_code, cfg.trigger.slope == SLOPE_RISING)
+        if x is not None:
+            return x, True
+    return (est if refined else None), refined

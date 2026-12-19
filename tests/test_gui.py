@@ -74,3 +74,63 @@ def test_recording(win, qtbot, monkeypatch, tmp_path):
     arrays, meta = load_npz(target)
     assert arrays["raw_ch1"].shape[0] == 5 and meta["kind"] == "recording"
     assert win.h_panel.tdiv.isEnabled()
+
+
+def test_single_settles_on_final_record(qtbot):
+    """After :SINGLE the real firmware sends two records, then repeats the last."""
+    from u2702a.acquisition import AcquisitionWorker
+    from u2702a.instrument.simulator import SimulatedScope
+
+    class TwoRecordScope(SimulatedScope):
+        def single(self):
+            super().single()
+            self._seq = []
+
+        def fetch(self):
+            if self._last_cmd != "single":
+                return super().fetch()
+            if len(self._seq) < 2:
+                self._state = "run"
+                self._last = 0
+                f = super().fetch()
+                self._state = "single"
+                if f is not None:
+                    self._seq.append(f)
+                return f
+            return self._seq[-1]  # repeated record
+
+    w = AcquisitionWorker(lambda: TwoRecordScope(seed=1, fps=1000))
+    got, states = [], []
+    w.frameReady.connect(got.append)
+    w.stateChanged.connect(states.append)
+    w.start()
+    try:
+        w.cmd_connect(autorun=False)
+        qtbot.waitUntil(lambda: w.state == acq.STOPPED, timeout=3000)
+        states.clear()
+        w.cmd_single()
+        qtbot.waitUntil(lambda: states[-2:] == [acq.SINGLE, acq.STOPPED], timeout=3000)
+        assert len(got) == 2 and got[-1].payload_id != got[0].payload_id
+    finally:
+        w.shutdown()
+
+
+def test_deep_fetch_via_worker(qtbot):
+    from u2702a.acquisition import AcquisitionWorker
+    from u2702a.instrument.simulator import SimulatedScope
+
+    w = AcquisitionWorker(lambda: SimulatedScope(seed=1))
+    recs, progress = [], []
+    w.deepReady.connect(recs.append)
+    w.deepProgress.connect(lambda a, b: progress.append((a, b)))
+    w.start()
+    try:
+        w.cmd_connect(autorun=False)
+        qtbot.waitUntil(lambda: w.state == acq.STOPPED, timeout=3000)
+        w.cmd_fetch_deep([1])
+        qtbot.waitUntil(lambda: bool(recs), timeout=20000)
+        r = recs[0]
+        assert r.channels == [1] and r.sample_rate > 0 and r.n_points > 10**6
+        assert progress and progress[-1][0] == progress[-1][1]
+    finally:
+        w.shutdown()

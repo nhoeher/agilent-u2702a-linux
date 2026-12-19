@@ -19,6 +19,7 @@ import numpy as np
 from . import tables
 from .model import (
     COUPLING_AC,
+    DeepRecord,
     SLOPE_RISING,
     SRC_CH2,
     SWEEP_AUTO,
@@ -59,6 +60,7 @@ class SimulatedScope(ScopeBase):
         self._fps = fps
         self._noise = noise
         self._state = "stop"  # stop | run | single
+        self._last_cmd = "stop"
         self._last = 0.0
         self.connected = False
 
@@ -76,13 +78,14 @@ class SimulatedScope(ScopeBase):
         return cfg
 
     def run(self) -> None:
-        self._state = "run"
+        self._state = self._last_cmd = "run"
 
     def stop(self) -> None:
         self._state = "stop"
+        self._last_cmd = "stop"
 
     def single(self) -> None:
-        self._state = "single"
+        self._state = self._last_cmd = "single"
 
     # -- signal generation --
 
@@ -117,20 +120,54 @@ class SimulatedScope(ScopeBase):
             if cfg.trigger.sweep != SWEEP_AUTO:
                 return None
             tc, status = phase, STATUS_AUTO_BIT
-        t = time_axis(cfg.timebase.scale, cfg.timebase.position) + tc
-        halves = []
         enabled = cfg.enabled_channels()
-        for n in (enabled if len(enabled) == 2 else enabled * 2 or [1, 1]):
-            fn, period = SIGNALS[n]
-            ch = cfg.ch(n)
-            v = fn(t)
-            if ch.coupling == COUPLING_AC:
-                v = v - fn(np.linspace(0, period, 1000, endpoint=False)).mean()
-            noise = self._noise * (0.4 if ch.bw_limit else 1.0)
-            v = v + self._rng.normal(0, noise + 0.02 * ch.scale / 32, v.shape)
-            # instrument digitises at the BNC
-            halves.append(volts_to_codes(v / ch.probe, ch.bnc_scale, ch.bnc_offset))
+        tdiv = cfg.timebase.scale
+        t = time_axis(tdiv, cfg.timebase.position, max(1, len(enabled))) + tc
+        noise_codes = lambda: np.clip(np.round(self._rng.normal(128, 0.6, tables.RECORD_POINTS)), 0, 255)
+        if len(enabled) == 1 and tables.interleaved(tdiv, 1):
+            codes = self._codes(enabled[0], t)  # 2512 points: B0, A0, B1, A1, ...
+            halves = [codes[1::2], codes[0::2]]
+        else:
+            halves = [self._codes(n, t) if n in enabled else noise_codes() for n in (1, 2)]
         return make_payload(status, halves[0], halves[1])
+
+    def _codes(self, n: int, t: np.ndarray) -> np.ndarray:
+        """Digitise channel ``n`` at times ``t`` (as the instrument does, at the BNC)."""
+        fn, period = SIGNALS[n]
+        ch = self.config.ch(n)
+        v = fn(t)
+        if ch.coupling == COUPLING_AC:
+            v = v - fn(np.linspace(0, period, 1000, endpoint=False)).mean()
+        noise = self._noise * (0.4 if ch.bw_limit else 1.0)
+        v = v + self._rng.normal(0, noise + 0.02 * ch.scale / 32, v.shape)
+        return volts_to_codes(v / ch.probe, ch.bnc_scale, ch.bnc_offset)
+
+    def fetch_deep(self, channels=None, progress=None) -> DeepRecord:
+        """Synthesise a deep-memory record (same layout/time base rules as the real scope)."""
+        cfg = self.config
+        single = self._last_cmd == "single"
+        n_total = tables.DEEP_POINTS_SINGLE if single else tables.DEEP_POINTS_STOP
+        fs = tables.deep_sample_rate(cfg.timebase.scale, n_total)
+        trim = tables.DEEP_TRIM
+        n = n_total - 2 * trim
+        t0 = (trim - n_total / 2) / fs + cfg.timebase.position
+        chans = channels or cfg.enabled_channels() or [1]
+        raw, chunk = {}, 1 << 22
+        for k, c in enumerate(chans):
+            out = np.empty(n, np.uint8)
+            for i in range(0, n, chunk):
+                m = min(chunk, n - i)
+                t = t0 + (i + np.arange(m)) / fs
+                out[i:i + m] = self._codes(c, t)
+                if progress:
+                    progress(k * n + i + m, len(chans) * n)
+            raw[c] = out
+        return DeepRecord(
+            raw=raw,
+            scale={c: cfg.ch(c).scale for c in chans},
+            offset={c: cfg.ch(c).offset for c in chans},
+            sample_rate=fs, t0=t0, config=cfg.copy(), timestamp=time.time(), single=single,
+        )
 
     def fetch(self):
         if self._state == "stop":

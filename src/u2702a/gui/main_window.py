@@ -104,7 +104,12 @@ class MainWindow(QMainWindow):
         self.worker.disconnected.connect(self._on_disconnected)
         self.worker.message.connect(self._on_message)
         self.worker.error.connect(self._on_error)
+        self.worker.deepProgress.connect(self._on_deep_progress)
+        self.worker.deepReady.connect(self._on_deep_ready)
+        self.worker.deepFailed.connect(self._on_deep_failed)
         self.worker.start()
+        self._deep_busy = False
+        self.deep_viewers: list = []
 
         self._apply_debounce = QTimer(self, singleShot=True, interval=150)
         self._apply_debounce.timeout.connect(self._send_config)
@@ -183,6 +188,13 @@ class MainWindow(QMainWindow):
         self.btn_record.setMenu(rm)
         self.btn_record.clicked.connect(self._toggle_record)
         tb.addWidget(self.btn_record)
+
+        self.btn_deep = self._tool_button(
+            "Deep memory", "memory",
+            "Download the full acquisition memory (16 Mpts after Stop, 32 Mpts after Single,\n"
+            "up to 500 MSa/s) and open it in a zoomable viewer")
+        self.btn_deep.clicked.connect(self.fetch_deep)
+        tb.addWidget(self.btn_deep)
 
         self.btn_presets = self._tool_button("Presets", "sliders", "Save / load scope settings")
         self.btn_presets.setPopupMode(QToolButton.InstantPopup)
@@ -294,6 +306,11 @@ class MainWindow(QMainWindow):
             card.set_icon_provider(lambda name, c=t.text_muted: th.icon(name, c, 14))
         self.meas_panel.set_channel_colors(t.ch1, t.ch2)
         self.view.set_config(self.cfg)
+        for v in list(getattr(self, "deep_viewers", [])):
+            try:
+                v.set_theme(t)
+            except RuntimeError:  # window already deleted
+                self.deep_viewers.remove(v)
 
     def cycle_theme(self) -> None:
         modes = list(th.MODES)
@@ -403,7 +420,8 @@ class MainWindow(QMainWindow):
         repolish(self.btn_run)
         self.btn_run.setIcon(th.icon("stop" if state == acq.RUNNING else "play", "#ffffff"))
         for w in (self.btn_run, self.btn_single, self.btn_record):
-            w.setEnabled(connected)
+            w.setEnabled(connected and not getattr(self, "_deep_busy", False))
+        self.btn_deep.setEnabled(state == acq.STOPPED and not getattr(self, "_deep_busy", False))
         self.btn_connect.setEnabled(state != acq.CONNECTING)
         if not running:
             self.lbl_fps.setText("")
@@ -681,6 +699,45 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
 
+    # ======================================================== deep memory
+
+    def fetch_deep(self) -> None:
+        if self.worker.state != acq.STOPPED or self._deep_busy:
+            return
+        chans = self.cfg.enabled_channels() or [1]
+        secs = (9.5 if getattr(self.worker.scope, "_last_cmd", "") == "single" else 4.7) * len(chans)
+        self._deep_busy = True
+        self._on_state(self.worker.state)
+        self.view.set_center_message(f"Downloading deep memory… (≈{secs:.0f} s)")
+        self.worker.cmd_fetch_deep(chans)
+
+    def _on_deep_progress(self, got: int, total: int) -> None:
+        pct = 100 * got / max(1, total)
+        self.view.set_center_message(f"Downloading deep memory… {pct:.0f} %")
+        self.statusBar().showMessage(f"Deep memory: {got / 1e6:.1f} / {total / 1e6:.1f} Mpts", 2000)
+
+    def _deep_done(self) -> None:
+        self._deep_busy = False
+        self.view.set_center_message("")
+        self._on_state(self.worker.state)
+
+    def _on_deep_failed(self, msg: str) -> None:
+        self._deep_done()
+        QMessageBox.warning(self, "Deep memory", f"Download failed:\n{msg}")
+
+    def _on_deep_ready(self, rec) -> None:
+        from .deep_view import DeepViewer
+
+        self._deep_done()
+        viewer = DeepViewer(rec, self.theme, self.idn, save_dir=self._save_dir())
+        viewer.setAttribute(Qt.WA_DeleteOnClose)  # frees the (large) record when closed
+        viewer.closed.connect(lambda v: v in self.deep_viewers and self.deep_viewers.remove(v))
+        viewer.saveDirChanged.connect(lambda d: self.settings.setValue("save_dir", d))
+        self.deep_viewers.append(viewer)
+        viewer.show()
+        self.statusBar().showMessage(
+            f"Deep memory: {rec.n_points / 1e6:.1f} Mpts × {len(rec.channels)} ch at {rec.sample_rate / 1e6:.0f} MSa/s", 6000)
+
     # ============================================================== close
 
     def closeEvent(self, ev):  # noqa: N802
@@ -693,5 +750,10 @@ class MainWindow(QMainWindow):
         self.settings.setValue("cursor_expanded", self.cursor_panel.toggle.isChecked())
         self._render_timer.stop()
         self._hotplug_timer.stop()
+        for v in list(self.deep_viewers):
+            try:
+                v.close()
+            except RuntimeError:
+                pass
         self.worker.shutdown()
         super().closeEvent(ev)

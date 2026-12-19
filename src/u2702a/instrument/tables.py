@@ -7,12 +7,10 @@ import math
 # Record geometry (display record of WAV:DATA?): 1256 points, 125 points/div.
 RECORD_POINTS = 1256
 POINTS_PER_DIV = 125
-TRIGGER_INDEX = 628  # sample index of the trigger point when position == 0
-
-# Real ADC rate limits (TODO verify on hardware: single-channel interleaving)
-MAX_RATE_ONE_CHANNEL = 1e9
-MAX_RATE_TWO_CHANNELS = 500e6
-
+# Sample index of the trigger point when position == 0. Measured on a U2702A
+# (fw V2.47-2.05-1.05) with a sharp edge: mean 629.3 (±1.1 samples trigger jitter)
+# across 500 ns ... 100 µs/div.
+TRIGGER_INDEX = 629.3
 
 def _seq125(lo_exp: int, hi_exp: int, start: float, stop: float) -> list[float]:
     out = []
@@ -33,26 +31,63 @@ VDIV_MIN, VDIV_MAX = VDIV_BNC[0], VDIV_BNC[-1]
 TDIV_MIN, TDIV_MAX = TDIV[0], TDIV[-1]
 
 
+# ADC: 500 MSa/s per channel. With exactly one channel on and a time base
+# faster than 500 ns/div both ADCs sample that channel interleaved, giving a
+# 2512-point record at 2x the rate (vendor driver + verified on hardware).
+ADC_RATE = 500e6
+INTERLEAVE_BELOW_TDIV = 500e-9
+MAX_RATE_TWO_CHANNELS = ADC_RATE
+MAX_RATE_ONE_CHANNEL = 2 * ADC_RATE
+
+# Deep memory (:WAVEFORM:RECALL?): 16 Mi samples after :STOP, 32 Mi after :SINGLE.
+DEEP_POINTS_STOP = 16 * 2**20
+DEEP_POINTS_SINGLE = 32 * 2**20
+DEEP_TRIM = 2048  # samples discarded at each end (as the vendor driver does)
+
+
+def interleaved(tdiv: float, n_enabled: int) -> bool:
+    return n_enabled == 1 and tdiv < INTERLEAVE_BELOW_TDIV * 0.999
+
+
+def record_points(tdiv: float, n_enabled: int = 2) -> int:
+    return 2 * RECORD_POINTS if interleaved(tdiv, n_enabled) else RECORD_POINTS
+
+
 def max_real_rate(n_enabled: int) -> float:
     return MAX_RATE_ONE_CHANNEL if n_enabled <= 1 else MAX_RATE_TWO_CHANNELS
 
 
-def nominal_rate(tdiv: float) -> float:
+def nominal_rate(tdiv: float, n_enabled: int = 2) -> float:
     """Point rate of the display record (points / second)."""
-    return POINTS_PER_DIV / tdiv
+    return (2 if interleaved(tdiv, n_enabled) else 1) * POINTS_PER_DIV / tdiv
 
 
-def effective_rate(tdiv: float, n_enabled: int = 1) -> float:
-    """Rate at which the ADC actually samples for this timebase."""
-    return min(nominal_rate(tdiv), max_real_rate(n_enabled))
+def effective_rate(tdiv: float, n_enabled: int = 2) -> float:
+    """Rate at which the ADC(s) actually sample for this time base."""
+    r = min(POINTS_PER_DIV / tdiv, ADC_RATE)
+    return 2 * r if interleaved(tdiv, n_enabled) else r
 
 
-def is_interpolated(tdiv: float, n_enabled: int = 1) -> bool:
-    return nominal_rate(tdiv) > max_real_rate(n_enabled) * 1.0001
+def is_interpolated(tdiv: float, n_enabled: int = 2) -> bool:
+    return nominal_rate(tdiv, n_enabled) > effective_rate(tdiv, n_enabled) * 1.0001
 
 
-def sample_interval(tdiv: float) -> float:
-    return tdiv / POINTS_PER_DIV
+def sample_interval(tdiv: float, n_enabled: int = 2) -> float:
+    return 1.0 / nominal_rate(tdiv, n_enabled)
+
+
+def trigger_index(tdiv: float, n_enabled: int = 2) -> float:
+    """Index of the trigger point in the display record (position = 0)."""
+    return 2 * TRIGGER_INDEX + 0.5 if interleaved(tdiv, n_enabled) else TRIGGER_INDEX
+
+
+def deep_sample_rate(tdiv: float, n_points: int) -> float:
+    """Sample rate of a deep-memory record: 500 MSa/s / 2^k, the fastest rate at
+    which ``n_points`` still cover the 10 screen divisions (verified 10 µs–5 ms/div)."""
+    rate = ADC_RATE
+    while n_points / rate < 10 * tdiv * 0.999 and rate > 1.0:
+        rate /= 2
+    return rate
 
 
 def rate_choices(n_enabled: int = 1) -> list[tuple[float, float]]:

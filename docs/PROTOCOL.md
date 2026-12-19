@@ -6,7 +6,9 @@ small, undocumented SCPI dialect over USBTMC.
 
 Legend: **[C]** seen in USB captures of Agilent Measurement Manager (published
 with github.com/Luca-Timo/Agilent-U2702A), **[P]** from python-usbtmc,
-**[D]** Keysight documentation, **[H]** verified on our own hardware,
+**[D]** Keysight documentation, **[V]** static analysis of Keysight's IVI driver
+package (see IVI_DRIVER_ANALYSIS.md), **[H]** verified on our own hardware
+(U2702A, firmware V2.47-2.05-1.05, 2026-12-20),
 **[?]** assumption / not yet verified.
 
 ## 1. Enumeration and boot mode
@@ -28,14 +30,18 @@ Switch sequence, once per power cycle **[P]** (all on EP0, `wValue = 0`):
 | 6 | `0x40` (vendor, OUT) | `0x0C` | `0x0475` | `00 00 01 01 00 00 08 01` |
 
 The device then re-enumerates as `0957:2918` with the same serial number
-(allow up to ~20 s). Implementation: `src/u2702a/transport/modeswitch.py`.
+(~1 s on our unit) **[H]**. Implementation: `src/u2702a/transport/modeswitch.py`.
+The IN requests return model, version strings, e.g. `U2702A`, `1.05`,
+`V2.47-2.05` **[H]**.
 
 ## 2. Transport
 
 Standard USBTMC bulk messages (12-byte headers), commands sent **without** a
 trailing newline (EOM bit terminates), responses end in LF **[C]**.
-Unknown commands/queries are silently ignored: a query simply times out
-**[C]**, so every timeout is followed by a USBTMC `INITIATE_CLEAR`.
+Unknown queries are not answered (they time out) **[C][H]**, so every timeout is
+followed by a USBTMC `INITIATE_CLEAR`. They do, however, push
+`-113,"Undefined header"` into the error queue, readable with `SYST:ERR?` **[H]**.
+Bulk-IN throughput is ~3.5 MB/s regardless of transfer size **[H]**.
 After each setting change, AMM sends `*OPC?` (scale changes take ~0.7 s) **[C]**.
 
 ## 3. Commands
@@ -62,7 +68,16 @@ Numbers formatted like `1.000000E-001` **[C]**. Channel `n` ∈ {1, 2}.
 | holdoff | `TRIGGER:HOLDOFF <s>` | min 60 ns [C] |
 | waveform | `WAV:DATA?` | see §4 [C] |
 
-Not available (time out): `WAV:PRE?`, `MEAS:*`, `CHANNEL<n>:PROBE?` **[C]**.
+More queries answering on our unit **[H]**: `SYST:ERR?`, `*ESR?`, `*STB?`, `*TST?`,
+`SYST:VERS?` (1997.0), `ACQ:TYPE?`, `TIM:RANG?`, `TIM:REF?`, `TIM:MODE?`, `TIM:DEL?`,
+`TRIGGER:EDGE:COUPLING?`, `TRIGGER:NREJECT?`, `TER?` (always +1, useless),
+`OPER:COND?`, `:WAVEFORM:TRIGGER?`, `:SYSTEM:CDES?`, `:SYSTEM:HEALTH?`,
+`CAL:DATE?`, `:DIAG:TEMP? LOC`.
+`ACQ:TYPE NORMAL|PEAK` exists; averaging is done on the PC by the vendor software **[V]**.
+
+Not available (time out): `WAV:PRE?`, `MEAS:*`, `CHANNEL<n>:PROBE?` **[C]**,
+`ACQ:SRAT?`, `ACQ:POIN?`, `WAV:POIN?`, `WAV:FORM?` **[H]**.
+**Never send** the calibration / FPGA commands listed in IVI_DRIVER_ANALYSIS.md §2.9.
 Probe attenuation and measurements are therefore handled in software.
 Sample rate and record length are **not** settable over this interface [D].
 
@@ -75,31 +90,66 @@ IEEE 488.2 definite block `#8NNNNNNNN<payload>\n`.
 
 | bytes | content |
 |---|---|
-| `[0]` | status; bit 0 ≈ auto-/force-triggered [C, tentative] |
-| `[1]` | `0x00` |
+| `[0:2]` | 16-bit LE status word; bit 0 = auto-/force-triggered **[H]** (1 when no real trigger occurred); bits 1–2 trigger location, 3–9 edge counter … **[V]** |
 | `[2:1258]` | half A: 1256 × uint8 |
 | `[1258:2514]` | half B: 1256 × uint8 |
 
-Both channels on: A = CH1, B = CH2. One channel on: both halves contain that
-channel (probably interleaved ADCs) [C, order unverified].
+Half A is CH1 and half B is CH2, also when only one channel is on **[V]**.
+Exception: exactly one channel on and time base < 500 ns/div → both ADCs
+sample that channel interleaved, record = `B0, A0, B1, A1, …` (2512 points,
+2× rate, 1 GSa/s) **[V][H]**.
 
-Conversion [C, numerically verified on captures]:
+Conversion **[C][H]**:
 
 ```
 V_bnc = (code − 128) · (8 · Vdiv_bnc / 256) + offset_bnc      # 32 codes/div
-t_i   = (i − 628) · tdiv / 125 + position                     # 125 points/div
+t_i   = (i − 629.3) · tdiv / 125 + position                   # 125 points/div
+        (interleaved: (i − 1259.1) · tdiv / 250 + position)
 ```
+
+The trigger index 629.3 was measured with a sharp edge (500 ns … 100 µs/div);
+the scope's trigger jitter is ±1.1 samples **[H]**. ADC rate =
+min(125/tdiv, 500 MSa/s), ×2 when interleaved **[V][H]**.
 
 Above ≈ 250 MSa/s per channel the 1250-point record is partly interpolated by
 the scope (data sheet: sin(x)/x for 1 ns … 100 ns/div) [D].
 
-In RUN mode `WAV:DATA?` can be polled continuously (~30 records/s at
-100 µs/div) [C]. For single shots: `:SINGLE`, then poll until a record arrives.
+In RUN mode `WAV:DATA?` can be polled continuously (≈87 records/s at
+200 µs/div on our unit) **[H]**; no duplicates are returned while running.
+After `:STOP` the last record is returned repeatedly. After `:SINGLE` the
+firmware delivers **two distinct records** (~55 ms and ~95 ms after the
+command) and then repeats the second → poll until the record repeats **[H]**.
+Trigger level and slope behave as expected (Normal mode delivers nothing when
+the level is out of reach); beware that fast logic edges ring well beyond
+their nominal levels through a ×10 probe **[H]**.
 
-## 5. Open questions (to verify on hardware)
+## 5. Deep memory
+
+`:WAVEFORM:RECALL? CHAN<n>,16M` after `:STOP`, or `…,32M` after `:SINGLE`
+**[V][H]**. Other sizes are ignored (16M is always returned after Stop) **[H]**.
+After `:STOP` wait while `:WAVEFORM:TRIGGER?` returns 1 (memory still filling).
+
+Response: `#8` + 8 digits (= samples + 2) + 2-byte status word + 16 Mi / 32 Mi
+uint8 samples **[H]**. Transfer takes ~4.7 s / ~9.5 s per channel **[H]**.
+
+* Continuous record at `fs = 500 MSa/s / 2^k`, smallest k such that the record
+  covers the 10 screen divisions (500 MSa/s up to 1 ms/div with 16M, 250 MSa/s at
+  5 ms/div; 32M at 5 ms/div → 500 MSa/s) **[H]**. No interleaving in deep memory
+  (single channel: `CHAN2` returns the same data as `CHAN1`) **[H]**.
+* The trigger is nominally at the record centre, shifted by the trigger delay:
+  `t_i = (i − N/2)/fs + position` — usually within ±2 samples, but after some
+  reconfigurations (e.g. toggling a channel) the record is offset by up to a
+  few µs (observed +1024 and +2281 samples) **[H]**. The app therefore reads the
+  display record of the same acquisition (`WAV:DATA?` while stopped), matches
+  it against the deep record, and snaps to the trigger-level crossing
+  (`instrument/scope.py: locate_deep_trigger`); verified to ±2 ns **[H]**.
+* The first ~1000 samples are not part of the continuous record; the vendor
+  driver discards 2048 samples at each end, and so do we **[V][H]**.
+* Same voltage conversion as `WAV:DATA?` **[H]**.
+
+## 6. Open questions
 
 * Does the boot sequence work on every unit/firmware? (python-usbtmc issue #42)
-* Exact meaning of the status byte.
-* Sample order of the two halves in single-channel mode (2× resolution?).
-* `*RST`, `ACQ:TYPE`, averaging, `ACQ:SRAT?` behaviour.
-* Deep-memory transfer (`ReadFullWaveform` in the IVI driver).
+* Deep-memory time base beyond 5 ms/div and in roll mode (≥ 500 ms/div).
+* Meaning of the upper status-word bits (no correlation with the trigger
+  position was found) **[H]**.

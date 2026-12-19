@@ -207,6 +207,7 @@ class HorizontalPanel(_Panel):
             self._fill_rates()
             self._sync_rate()
             self._updating = False
+        self._update_info()
 
     def _sync_rate(self) -> None:
         td = self.tdiv.value() or 1e-3
@@ -227,8 +228,9 @@ class HorizontalPanel(_Panel):
 
     def _update_info(self) -> None:
         td = self.tdiv.value() or 1e-3
-        self.lbl_dt.setText(eng(tables.sample_interval(td), "s", 4))
-        self.lbl_pts.setText(f"{tables.RECORD_POINTS} pts")
+        n = self._n_enabled
+        self.lbl_dt.setText(eng(tables.sample_interval(td, n), "s", 4))
+        self.lbl_pts.setText(f"{tables.record_points(td, n)} pts")
         self.lbl_window.setText(eng(10 * td, "s", 4))
         self.badge.setVisible(tables.is_interpolated(td, self._n_enabled))
 

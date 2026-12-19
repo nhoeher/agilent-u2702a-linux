@@ -154,6 +154,7 @@ class Frame:
     sample_interval: float = 0.0  # s between points of ``t``
     real_sample_rate: float = 0.0  # Sa/s actually digitised (<= 1/sample_interval)
     interpolated: bool = False  # True if points were interpolated by the scope
+    payload_id: int = 0  # hash of the raw payload (detects repeated records)
 
     @property
     def channels(self) -> list[int]:
@@ -161,3 +162,48 @@ class Frame:
 
     def with_config(self, cfg: ScopeConfig) -> Frame:
         return replace(self, config=cfg)
+
+
+@dataclass
+class DeepRecord:
+    """A deep-memory capture (``:WAVEFORM:RECALL?``), 16 Mi (after Stop) or
+    32 Mi (after Single) samples per channel at up to 500 MSa/s.
+
+    Samples are kept as raw 8-bit codes to save memory; use :meth:`volts` and
+    :meth:`time_of` / :meth:`index_of` for conversions. Sample ``i`` is at time
+    ``t0 + i / sample_rate`` (0 = trigger point).
+    """
+
+    raw: dict[int, np.ndarray]  # channel -> uint8 codes (equal lengths)
+    scale: dict[int, float]  # channel -> V/div at the probe tip
+    offset: dict[int, float]  # channel -> V at the probe tip (screen centre)
+    sample_rate: float  # Sa/s
+    t0: float  # time of sample 0 relative to the trigger (s)
+    config: ScopeConfig
+    timestamp: float  # wall clock, time.time()
+    single: bool = False  # captured with :SINGLE (32 Mi) rather than after :STOP (16 Mi)
+    status: int = 0  # 16-bit status word of the record
+    trigger_aligned: bool = False  # t0 refined from the trigger edge found in the data
+
+    @property
+    def channels(self) -> list[int]:
+        return sorted(self.raw)
+
+    @property
+    def n_points(self) -> int:
+        return len(next(iter(self.raw.values()))) if self.raw else 0
+
+    @property
+    def duration(self) -> float:
+        return self.n_points / self.sample_rate if self.sample_rate else 0.0
+
+    def volts(self, n: int, start: int = 0, stop: int | None = None, dtype=np.float32) -> np.ndarray:
+        codes = self.raw[n][start:stop]
+        k = self.scale[n] / 32.0
+        return ((codes.astype(dtype) - 128) * dtype(k) + dtype(self.offset[n])).astype(dtype)
+
+    def time_of(self, i) -> np.ndarray | float:
+        return self.t0 + np.asarray(i, dtype=np.float64) / self.sample_rate
+
+    def index_of(self, t) -> np.ndarray | int:
+        return np.asarray((np.asarray(t, dtype=np.float64) - self.t0) * self.sample_rate)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import struct
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import usb.core
@@ -38,6 +39,7 @@ STATUS_SUCCESS = 0x01
 STATUS_PENDING = 0x02
 
 HEADER_SIZE = 12
+CHUNK = 1 << 20  # max bytes per bulk-IN read (usbfs transfer size limit)
 
 
 class UsbtmcError(IOError):
@@ -218,33 +220,47 @@ class UsbtmcDevice:
         except usb.core.USBTimeoutError as e:
             raise UsbtmcTimeout(f"write timed out: {payload[:40]!r}") from e
 
-    def read_raw(self, max_size: int = 1 << 20, timeout_ms: int | None = None) -> bytes:
-        """Read one complete device-dependent message (possibly several transfers until EOM)."""
+    def read_raw(
+        self,
+        max_size: int = 1 << 20,
+        timeout_ms: int | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> bytes:
+        """Read one complete device-dependent message (possibly several transfers until EOM).
+
+        Large messages are read in chunks of :data:`CHUNK` bytes because Linux
+        usbfs limits the size of a single transfer. ``progress(received, total)``
+        is called after each chunk.
+        """
         t = timeout_ms or self.timeout_ms
         out = bytearray()
         while True:
             btag = self._tag()
             try:
                 self.ep_out.write(pack_request_dev_dep_msg_in(btag, max_size), timeout=t)
-                # read enough for header + requested payload, rounded to packets
-                want = HEADER_SIZE + max_size
+                want = min(HEADER_SIZE + max_size, CHUNK)
                 want += (-want) % self.max_packet
-                chunk = bytes(self.ep_in.read(want, timeout=t))
+                first = bytes(self.ep_in.read(want, timeout=t))
             except usb.core.USBTimeoutError as e:
                 raise UsbtmcTimeout("read timed out") from e
-            hdr = unpack_dev_dep_msg_in_header(chunk)
+            hdr = unpack_dev_dep_msg_in_header(first)
             if hdr.btag != btag:
                 raise UsbtmcError(f"bTag mismatch (sent {btag}, got {hdr.btag})")
-            data = chunk[HEADER_SIZE:]
-            # the transfer may span several USB reads if larger than our buffer
+            data = bytearray(first[HEADER_SIZE:])
             while len(data) < hdr.transfer_size:
+                n = min(hdr.transfer_size - len(data), CHUNK)
+                n += (-n) % self.max_packet
                 try:
-                    more = bytes(self.ep_in.read(hdr.transfer_size - len(data) + self.max_packet, timeout=t))
+                    more = self.ep_in.read(n, timeout=t)
                 except usb.core.USBTimeoutError as e:
-                    raise UsbtmcTimeout("read (continuation) timed out") from e
-                if not more:
+                    raise UsbtmcTimeout(
+                        f"read (continuation) timed out after {len(data)}/{hdr.transfer_size} bytes"
+                    ) from e
+                if len(more) == 0:
                     break
                 data += more
+                if progress:
+                    progress(len(out) + len(data), len(out) + hdr.transfer_size)
             out += data[: hdr.transfer_size]
             if hdr.eom:
                 return bytes(out)

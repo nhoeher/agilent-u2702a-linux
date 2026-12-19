@@ -5,10 +5,13 @@ modular oscilloscopes** on Linux. Keysight only supports these scopes on
 Windows; this app talks to them directly over USB (pyusb + a small USBTMC
 implementation).
 
-* Live waveform view (≈30 frames/s), Run / Stop / Single
+* Live waveform view (up to ≈90 frames/s), Run / Stop / Single
 * Two channels: V/div, offset, DC/AC coupling, bandwidth limit, probe ×1/×10/×100
 * Time base with a linked **sample-rate ⇄ time/div** selector and trigger delay
 * Edge trigger: CH1 / CH2 / EXT, rising / falling, level, Auto / Normal, 50 % button
+* **Deep memory**: download the full acquisition memory (16 Mpts after Stop,
+  32 Mpts after Single, up to 500 MSa/s, e.g. 67 ms at 2 ns resolution) and
+  explore it in a zoomable viewer; save as .npz or the visible range as CSV
 * Automatic measurements (Vpp, min, max, mean, RMS, frequency, period)
 * Time and voltage cursors (Δt, 1/Δt, ΔV, ΔV/Δt)
 * Save the current waveform as **CSV**, **NumPy .npz** or **PNG** screenshot
@@ -67,11 +70,17 @@ happens once per power cycle.
 
 ### Notes and limitations
 
-* The firmware returns a fixed **1256-point display record** per channel
-  (125 points/div). The sample rate is therefore tied to the time base:
-  `rate = 125 / (s/div)`, capped by the ADC. When the record has more points
-  than the ADC actually sampled, the scope interpolates (shown as
-  "interpolated").
+* The live display uses the scope's **1256-point display record** per channel
+  (125 points/div). Its sample rate is tied to the time base:
+  `rate = min(125 / (s/div), 500 MSa/s)`. With a single channel below
+  500 ns/div both ADCs are interleaved: 2512 points at up to 1 GSa/s. When the
+  record has more points than the ADC sampled, the scope interpolates (shown as
+  "interpolated"). The sample rate cannot be set independently on this
+  instrument — not even by Keysight's own software.
+* **Deep memory** is the way to get many more samples: after Stop or Single,
+  press *Deep memory*. The transfer runs at ~3.5 MB/s (≈5 s per channel after
+  Stop, ≈10 s after Single). The record rate is 500 MSa/s as long as the
+  memory covers the screen (up to 1 ms/div after Stop), then halves per step.
 * Probe attenuation and measurements are computed in software; the
   instrument itself only knows volts at its BNC input.
 * Saved CSV files start with `# key: value` metadata lines (instrument, time,
@@ -79,6 +88,16 @@ happens once per power cycle.
   codes and a JSON `metadata` string; recordings additionally contain
   per-frame timestamps and settings. Load with
   `u2702a.storage.load_npz(path)` or plain `numpy.load`.
+
+## Test-signal generator (optional)
+
+`tools/rp2040_siggen/main.py` turns any RP2040 board (Raspberry Pi Pico,
+RP2040-Zero, …) into a reference signal source for checking the scope and the
+app: flash MicroPython, copy the file as `main.py`
+(`mpremote cp tools/rp2040_siggen/main.py :main.py + reset`). GP14 outputs a
+1 kHz square wave (reconfigurable live), GP2 1 kHz/25 %, GP4 100 kHz and GP6 a
+10 µs pulse every 100 ms. With it attached to CH1 (×10 probe), run the
+hardware tests: `U2702A_HW=1 U2702A_SIGGEN=1 pytest -q tests/hw`.
 
 ## Diagnostics
 
@@ -92,7 +111,10 @@ the (undocumented) command set:
 .venv/bin/u2702a-probe frames -n 50    # raw waveform blocks + statistics
 ```
 
-What is known about the protocol is collected in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+What is known about the protocol is collected in [docs/PROTOCOL.md](docs/PROTOCOL.md);
+[docs/IVI_DRIVER_ANALYSIS.md](docs/IVI_DRIVER_ANALYSIS.md) documents what the
+official Windows driver sends (from static analysis, including commands that
+must **never** be sent because they alter calibration data).
 
 ## Development
 
@@ -104,7 +126,8 @@ U2702A_HW=1 .venv/bin/python -m pytest -q tests/hw   # with a scope attached
 
 Layout: `transport/` (USBTMC + boot-mode switch), `instrument/` (model, driver,
 simulator, payload decoding), `acquisition.py` (worker thread),
-`storage.py`, `measurements.py`, `gui/` (PySide6 + pyqtgraph).
+`storage.py`, `measurements.py`, `gui/` (PySide6 + pyqtgraph; `deep_view.py`
+is the deep-memory viewer).
 
 ## Troubleshooting
 

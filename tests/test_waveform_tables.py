@@ -90,10 +90,51 @@ def test_code_volt_conversion_matches_capture_analysis():
 def test_time_axis():
     t = time_axis(100e-6, 0.0)
     assert len(t) == N
-    assert t[tables.TRIGGER_INDEX] == 0
+    assert np.interp(tables.TRIGGER_INDEX, np.arange(N), t) == pytest.approx(0, abs=1e-12)
     assert t[1] - t[0] == pytest.approx(0.8e-6)
     t2 = time_axis(100e-6, 50e-6)
-    assert t2[tables.TRIGGER_INDEX] == pytest.approx(50e-6)
+    assert np.interp(tables.TRIGGER_INDEX, np.arange(N), t2) == pytest.approx(50e-6)
+    # interleaved single-channel record: twice the points, half the interval, same trigger time
+    ti = time_axis(100e-9, 0.0, n_enabled=1)
+    assert len(ti) == 2 * N and ti[1] - ti[0] == pytest.approx(0.4e-9)
+    assert np.interp(tables.trigger_index(100e-9, 1), np.arange(2 * N), ti) == pytest.approx(0, abs=1e-15)
+
+
+def test_rate_model_matches_vendor_driver():
+    # two channels: min(125/tdiv, 500 MSa/s)
+    assert tables.effective_rate(200e-9, 2) == 500e6
+    assert tables.effective_rate(500e-9, 2) == pytest.approx(250e6)
+    assert tables.effective_rate(1e-3, 2) == pytest.approx(125e3)
+    # one channel below 500 ns/div: interleaved, x2
+    assert tables.interleaved(200e-9, 1) and not tables.interleaved(500e-9, 1) and not tables.interleaved(200e-9, 2)
+    assert tables.effective_rate(200e-9, 1) == 1e9
+    assert tables.record_points(200e-9, 1) == 2512 and tables.record_points(200e-9, 2) == 1256
+
+
+def test_deep_sample_rate_rule():
+    n16, n32 = tables.DEEP_POINTS_STOP, tables.DEEP_POINTS_SINGLE
+    for td in (1e-9, 1e-6, 100e-6, 1e-3):
+        assert tables.deep_sample_rate(td, n16) == 500e6  # verified on hardware
+    assert tables.deep_sample_rate(5e-3, n16) == 250e6  # verified
+    assert tables.deep_sample_rate(5e-3, n32) == 500e6  # verified (single shot)
+    for td in tables.TDIV:
+        r = tables.deep_sample_rate(td, n16)
+        assert n16 / r >= 10 * td * 0.999 and (r == 500e6 or n16 / (2 * r) < 10 * td)
+
+
+def test_channel_halves_and_interleave():
+    a = np.full(N, 100, np.uint8)
+    b = np.full(N, 200, np.uint8)
+    cfg = ScopeConfig()
+    cfg.ch(1).enabled, cfg.ch(2).enabled = False, True
+    cfg.timebase.scale = 1e-6
+    f = build_frame(make_payload(0, a, b), cfg)
+    assert f.channels == [2] and np.all(f.raw[2] == 200)  # CH2 alone lives in half B
+    cfg.ch(1).enabled, cfg.ch(2).enabled = True, False
+    cfg.timebase.scale = 100e-9
+    f = build_frame(make_payload(0, a, b), cfg)
+    assert len(f.raw[1]) == 2 * N and f.raw[1][0] == 200 and f.raw[1][1] == 100  # B0, A0, B1, A1, ...
+    assert f.real_sample_rate == 1e9
 
 
 def test_build_frame_two_and_one_channel():
@@ -128,3 +169,48 @@ def test_config_commands_full_and_diff():
     new.timebase.scale = 2e-3
     cmds = config_commands(cfg, new)
     assert "TIM:SCAL 2.000000E-03" in cmds and "TIMEBASE:POS 0.000000E+00" in cmds
+
+
+def test_align_deep_to_display_finds_offset():
+    from u2702a.instrument.waveform import align_deep_to_display, find_crossing_near
+
+    rng = np.random.default_rng(0)
+    fs, period = 500e6, 1e-3  # 1 kHz square at 500 MSa/s
+    n = 4_000_000
+    t = np.arange(n) / fs
+    deep = np.where(np.mod(t + 0.3e-3, period) < period / 2, 185, 82).astype(np.uint8)
+    deep = np.clip(deep + rng.normal(0, 1, n), 0, 255).astype(np.uint8)
+    true_trig = n // 2 + 2281  # the trigger edge lies 2281 samples after the centre
+    # make sure a rising edge sits exactly at true_trig
+    shift = true_trig - int(np.nonzero(np.diff(deep[n // 2 - 300000:n // 2 + 300000].astype(int)) > 50)[0][0] + n // 2 - 300000 + 1)
+    deep = np.roll(deep, shift)
+    factor = 800.0  # 200 µs/div display record: 1.6 µs per point
+    ti = 629.3
+    k = np.arange(1256)
+    disp = deep[np.rint(true_trig + (k - ti) * factor).astype(int)]
+    est = align_deep_to_display(deep, disp, factor, ti, expected=n // 2)
+    assert est is not None and abs(est - true_trig) < factor
+    x = find_crossing_near(deep, est, 2.5 * factor, 133, rising=True)
+    assert x is not None and abs(x - true_trig) < 2
+    assert align_deep_to_display(deep, disp, 1.0, ti, n // 2) is None  # not oversampled
+
+
+def test_find_crossing_near():
+    from u2702a.instrument.waveform import find_crossing_near
+
+    codes = np.full(20000, 90, np.uint8)
+    codes[11024:] = 200
+    x = find_crossing_near(codes, 10000, 2000, 150, rising=True)
+    assert x is not None and abs(x - (11023 + 60 / 110)) < 1e-9
+    assert find_crossing_near(codes, 10000, 500, 150, rising=True) is None
+    assert find_crossing_near(codes, 11000, 2000, 150, rising=False) is None
+
+
+def test_driver_implements_the_scope_interface():
+    """Guard against methods accidentally ending up outside the class body."""
+    from u2702a.instrument.scope import U2702A, ScopeBase
+    from u2702a.instrument.simulator import SimulatedScope
+
+    for cls in (U2702A, SimulatedScope):
+        for name in ("connect", "close", "apply", "run", "stop", "single", "fetch", "fetch_deep"):
+            assert getattr(cls, name) is not getattr(ScopeBase, name, None), f"{cls.__name__}.{name} missing"

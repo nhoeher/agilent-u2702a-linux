@@ -46,6 +46,9 @@ class AcquisitionWorker(QThread):
     disconnected = Signal(str)  # reason
     message = Signal(str)
     error = Signal(str)
+    deepProgress = Signal(int, int)  # received, total samples
+    deepReady = Signal(object)  # DeepRecord
+    deepFailed = Signal(str)
 
     def __init__(self, scope_factory: Callable[[], ScopeBase], parent=None):
         super().__init__(parent)
@@ -61,6 +64,9 @@ class AcquisitionWorker(QThread):
         self._discard = 0
         self._errors = 0
         self._config = ScopeConfig()
+        self._last_payload = None
+        self._single_got = False
+        self._single_last_t = 0.0
 
     # ------------------------------------------------------------------ API
     # (thread-safe, called from the GUI thread)
@@ -85,6 +91,10 @@ class AcquisitionWorker(QThread):
 
     def cmd_single(self) -> None:
         self._q.put(("single", None))
+
+    def cmd_fetch_deep(self, channels: list[int] | None = None) -> None:
+        """Download the deep memory (only while stopped). Emits deepProgress/deepReady."""
+        self._q.put(("deep", channels))
 
     def shutdown(self, timeout_ms: int = 3000) -> None:
         self._quit = True
@@ -145,9 +155,12 @@ class AcquisitionWorker(QThread):
             elif cmd == "single":
                 self.scope.single()
                 self._discard = 0
+                self._single_got = False
                 self._last_frame_t = time.monotonic()
                 self._set_state(SINGLE)
                 self._set_trig(TRIG_WAIT)
+            elif cmd == "deep":
+                self._do_deep(arg)
         except Exception as e:  # noqa: BLE001
             self._on_io_error(e, context=cmd)
 
@@ -209,6 +222,9 @@ class AcquisitionWorker(QThread):
             self._discard = 1
         self._last_frame_t = time.monotonic()
 
+    def _finish_single(self) -> None:
+        self._set_state(STOPPED)
+
     def _poll(self) -> None:
         try:
             frame = self.scope.fetch()
@@ -217,13 +233,21 @@ class AcquisitionWorker(QThread):
             return
         self._errors = 0
         now = time.monotonic()
-        if frame is None:
-            # no new record: show WAIT if nothing arrived for a while
-            window = 10 * self._config.timebase.scale
-            if now - self._last_frame_t > max(0.3, 3 * window + 0.1):
-                self._set_trig(TRIG_WAIT)
+        window = 10 * self._config.timebase.scale
+        # The firmware repeats the last record once acquisition has stopped;
+        # after :SINGLE it delivers two distinct records, then repeats the last.
+        duplicate = frame is not None and frame.payload_id == self._last_payload and frame.payload_id != 0
+        if frame is None or duplicate:
+            if self.state == SINGLE and self._single_got and (
+                duplicate or now - self._single_last_t > 0.3 + 2 * window
+            ):
+                self._finish_single()
+                return
+            if frame is None and now - self._last_frame_t > max(0.3, 3 * window + 0.1):
+                self._set_trig(TRIG_WAIT)  # no new record for a while
             time.sleep(POLL_SLEEP_S)
             return
+        self._last_payload = frame.payload_id
         if self._discard > 0:
             self._discard -= 1
             return
@@ -231,7 +255,26 @@ class AcquisitionWorker(QThread):
         self._set_trig(TRIG_AUTO if frame.auto_triggered else TRIG_TRIGGERED)
         self.frameReady.emit(frame)
         if self.state == SINGLE:
-            self._set_state(STOPPED)
+            self._single_got = True
+            self._single_last_t = now
+
+    def _do_deep(self, channels: list[int] | None) -> None:
+        if self.state != STOPPED:
+            self.deepFailed.emit("Stop the acquisition (or take a single shot) first.")
+            return
+        self.message.emit("Downloading deep memory…")
+        try:
+            rec = self.scope.fetch_deep(channels, progress=lambda got, tot: self.deepProgress.emit(got, tot))
+        except Exception as e:  # noqa: BLE001
+            log.exception("deep memory download failed")
+            self.deepFailed.emit(str(e))
+            if self.scope is not None and getattr(self.scope, "tmc", None) is not None:
+                try:
+                    self.scope.tmc.clear()
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        self.deepReady.emit(rec)
 
     def _on_io_error(self, e: Exception, context: str) -> None:
         log.warning("I/O error during %s: %s", context, e)

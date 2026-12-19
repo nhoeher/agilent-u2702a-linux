@@ -14,7 +14,7 @@ import numpy as np
 
 from . import __version__
 from .instrument import waveform
-from .instrument.model import Frame, ScopeConfig
+from .instrument.model import DeepRecord, Frame, ScopeConfig
 
 SOFTWARE = f"u2702a-scope {__version__}"
 PRESET_FORMAT = "u2702a-preset"
@@ -350,3 +350,110 @@ class FrameRecorder:
                 cols = [np.full(self._points, i), np.full(self._points, self._timestamps[i]), t]
                 cols += [self._volts_from(codes[n][i : i + 1], n, i, i + 1)[0] for n in self._channels]
                 np.savetxt(fh, np.column_stack(cols), fmt=fmt, delimiter=",")
+
+
+# --- deep-memory records --------------------------------------------------------
+
+_DEEP_HOW_TO_LOAD = (
+    "Raw 8-bit codes per channel are stored as raw_ch{n} (uint8), with scale_ch{n} (V/div at the "
+    "probe tip), offset_ch{n} (V at the probe tip, screen centre), sample_rate (Sa/s) and t0 (time of "
+    "sample 0 relative to the trigger, s). Time of sample i: t = t0 + i / sample_rate  "
+    "(numpy: t = t0 + numpy.arange(N) / sample_rate). Voltage at the probe tip: "
+    "V = (raw - 128) * scale / 32 + offset  (cast raw to float first)."
+)
+
+
+def deep_metadata(rec: DeepRecord, idn: str = "") -> dict:
+    """JSON-serialisable description of a deep-memory record (no sample data)."""
+    channels = [int(n) for n in rec.channels]
+    return {
+        "software": SOFTWARE,
+        "idn": idn,
+        "timestamp": _iso_utc(rec.timestamp),
+        "timestamp_unix": float(rec.timestamp),
+        "kind": "deep",
+        "channels": channels,
+        "sample_rate": float(rec.sample_rate),
+        "t0": float(rec.t0),
+        "points": int(rec.n_points),
+        "single": bool(rec.single),
+        "status": int(rec.status),
+        "config": rec.config.to_dict(),
+        "scale": {str(n): float(rec.scale[n]) for n in channels},
+        "offset": {str(n): float(rec.offset[n]) for n in channels},
+        "how_to_load": _DEEP_HOW_TO_LOAD,
+    }
+
+
+def save_deep_npz(path: str | Path, rec: DeepRecord, idn: str = "") -> None:
+    """Deep record as an (uncompressed) NPZ: ``raw_ch{n}`` (uint8), ``scale_ch{n}``,
+    ``offset_ch{n}`` (0-d floats), ``sample_rate``, ``t0`` and ``metadata`` (JSON).
+
+    Not compressed: 16-32 Mi samples of noisy 8-bit data compress poorly and slowly.
+    Readable with :func:`load_npz` as well as :func:`load_deep_npz`.
+    """
+    if not rec.raw:
+        raise ValueError("deep record contains no channel data")
+    arrays: dict[str, np.ndarray] = {}
+    for n in rec.channels:
+        arrays[f"raw_ch{n}"] = np.ascontiguousarray(rec.raw[n], dtype=np.uint8)
+        arrays[f"scale_ch{n}"] = np.asarray(rec.scale[n], dtype=np.float64)
+        arrays[f"offset_ch{n}"] = np.asarray(rec.offset[n], dtype=np.float64)
+    arrays["sample_rate"] = np.asarray(rec.sample_rate, dtype=np.float64)
+    arrays["t0"] = np.asarray(rec.t0, dtype=np.float64)
+    arrays["metadata"] = np.array(_dumps(deep_metadata(rec, idn)))
+    with open(path, "wb") as fh:  # file object: numpy must not append ".npz"
+        np.savez(fh, **arrays)
+
+
+def load_deep_npz(path: str | Path) -> DeepRecord:
+    """Inverse of :func:`save_deep_npz`. Raises ValueError if ``path`` is not a deep record."""
+    with np.load(path, allow_pickle=False) as z:
+        files = set(z.files)
+        channels = sorted(int(k[6:]) for k in files if k.startswith("raw_ch") and k[6:].isdigit())
+        if not channels or "sample_rate" not in files or "t0" not in files:
+            raise ValueError("not a deep-memory record file")
+        meta = json.loads(str(z["metadata"][()])) if "metadata" in files else {}
+        raw = {n: np.asarray(z[f"raw_ch{n}"], dtype=np.uint8) for n in channels}
+        scale = {n: float(z[f"scale_ch{n}"]) for n in channels}
+        offset = {n: float(z[f"offset_ch{n}"]) for n in channels}
+        fs = float(z["sample_rate"])
+        t0 = float(z["t0"])
+    if len({len(a) for a in raw.values()}) != 1:
+        raise ValueError("channels of the deep record have different lengths")
+    ts = meta.get("timestamp_unix")
+    if ts is None and meta.get("timestamp"):
+        ts = datetime.fromisoformat(meta["timestamp"]).timestamp()
+    return DeepRecord(
+        raw=raw,
+        scale=scale,
+        offset=offset,
+        sample_rate=fs,
+        t0=t0,
+        config=ScopeConfig.from_dict(meta.get("config") or {}),
+        timestamp=float(ts or 0.0),
+        single=bool(meta.get("single", False)),
+        status=int(meta.get("status", 0)),
+    )
+
+
+def save_deep_csv(path: str | Path, rec: DeepRecord, start: int, stop: int, idn: str = "") -> None:
+    """Samples ``[start, stop)`` as CSV: ``# key: value`` header, ``time_s,ch1_V[,ch2_V]`` rows."""
+    n_pts = rec.n_points
+    start, stop = max(0, int(start)), min(n_pts, int(stop))
+    if stop <= start:
+        raise ValueError("empty sample range")
+    channels = rec.channels
+    meta = deep_metadata(rec, idn)
+    meta.pop("how_to_load", None)
+    meta.update(start_index=start, stop_index=stop, rows=stop - start)
+    fmt = [_TIME_FMT] + [_VOLT_FMT] * len(channels)
+    chunk = 262_144  # bound the temporaries (float64 time + float32 volts per chunk)
+    with _open_text(path) as fh:
+        _write_header(fh, meta)
+        fh.write(",".join(["time_s", *_ch_cols(channels)]) + "\n")
+        for lo in range(start, stop, chunk):
+            hi = min(lo + chunk, stop)
+            cols = [np.asarray(rec.time_of(np.arange(lo, hi)), dtype=np.float64)]
+            cols += [rec.volts(n, lo, hi) for n in channels]
+            np.savetxt(fh, np.column_stack(cols), fmt=fmt, delimiter=",")
