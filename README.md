@@ -8,7 +8,8 @@ implementation).
 * Live waveform view (up to ≈90 frames/s), Run / Stop / Single
 * Two channels: V/div, offset, DC/AC coupling, bandwidth limit, probe ×1/×10/×100
 * Time base with a linked **sample-rate ⇄ time/div** selector and trigger delay
-* Edge trigger: CH1 / CH2 / EXT, rising / falling, level, Auto / Normal, 50 % button
+* Edge trigger: CH1 / CH2 / EXT, rising / falling, level, Auto / Normal, 50 % button,
+  trigger coupling (DC / AC / LF reject / HF reject) and noise reject
 * **Deep memory**: download the full acquisition memory (16 Mpts after Stop,
   32 Mpts after Single, up to 500 MSa/s, e.g. 67 ms at 2 ns resolution) and
   explore it in a zoomable viewer; save as .npz or the visible range as CSV
@@ -44,8 +45,17 @@ sudo udevadm trigger --action=add --attr-match=idVendor=0957
 > The file name must sort **before** `73-seat-late.rules`; otherwise the
 > `uaccess` tag has no effect.
 
-Optionally install the desktop entry:
-`install -Dm644 packaging/u2702a-scope.desktop ~/.local/share/applications/u2702a-scope.desktop`
+### Install for everyday use (menu entry + icon)
+
+```bash
+packaging/install.sh            # app via pipx (or a private venv) + menu entry + icons
+packaging/install.sh --uninstall
+```
+
+This installs the app independently of the source tree (re-run it after
+pulling changes) and adds **U2702A Scope** to your application launcher. A
+development checkout can register itself instead with
+`.venv/bin/u2702a-scope --install-desktop`.
 
 ## Usage
 
@@ -130,6 +140,12 @@ simulator, payload decoding), `acquisition.py` (worker thread),
 is the deep-memory viewer).
 
 ## Troubleshooting
+
+* **The waveform occasionally jumps by half a period**: the scope triggered on
+  ringing/noise of the *other* edge (typical for fast logic signals through a
+  probe with a long ground lead, when the trigger level is close to the low
+  or high level). Use **50 %**, or set trigger coupling to **HF rej** (or
+  enable **Noise reject**) — verified to remove the effect completely.
 
 * **"No permission to access the scope"**: install the udev rule (above) and
   replug the scope.

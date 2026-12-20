@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- simplified logo for 16-32 px: screen + traces only -->
+  <rect x="1" y="1" width="30" height="30" rx="7" fill="#1A2135"/>
+  <rect x="1.5" y="1.5" width="29" height="29" rx="6.5" fill="none" stroke="#5E8BFF" stroke-opacity="0.45"/>
+  <path d="M16 4V28M4 16H28" stroke="#33415F" stroke-width="1"/>
+  <path d="M4 16 C 6.5 10, 9 10, 11 16 S 15.5 22, 18 16 S 22.5 10, 25 16 S 27 20, 28 18"
+        fill="none" stroke="#22C3E6" stroke-width="1.6" stroke-linecap="round"/>
+  <path d="M4.5 22H9V9.5H16V22H23V9.5H27.5" fill="none" stroke="#FFC933" stroke-width="2.4"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

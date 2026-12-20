@@ -81,7 +81,7 @@ class MainWindow(QMainWindow):
         self.idn = ""
         self.latest: Frame | None = None
         self._dirty = False
-        self._inflight = 0
+        self._apply_seq = 0  # sequence number of the newest config sent to the worker
         self._frame_times: collections.deque[float] = collections.deque(maxlen=30)
         self.recorder: storage.FrameRecorder | None = None
         self._record_limit = RECORD_LIMITS[0]
@@ -282,7 +282,7 @@ class MainWindow(QMainWindow):
             (QKeySequence("Ctrl+Shift+T"), self.cycle_theme),
         ):
             sc = QShortcut(QKeySequence(key), self)
-            sc.setContext(Qt.ApplicationShortcut)
+            sc.setContext(Qt.WindowShortcut)  # not inside the deep-memory viewers
             sc.activated.connect(fn)
 
     # =============================================================== theme
@@ -349,9 +349,9 @@ class MainWindow(QMainWindow):
         if self.simulate or self.worker.state != acq.DISCONNECTED:
             return
         try:
-            from ..transport.modeswitch import list_scopes
+            from ..transport.modeswitch import scope_present
 
-            present = bool(list_scopes())
+            present = scope_present()
         except Exception:  # noqa: BLE001
             return
         if present and not self._device_present and not self._user_disconnected:
@@ -385,6 +385,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Connected to {idn}", 4000)
 
     def _on_disconnected(self, reason: str) -> None:
+        if self._deep_busy:
+            self._deep_done()
         self.conn_pill.set_state("idle", "Not connected")
         self.btn_connect.setText("Connect")
         self.btn_connect.setIcon(th.icon("plug", self.theme.text))
@@ -415,10 +417,10 @@ class MainWindow(QMainWindow):
         self.view.set_state(pill_state, text)
         running = state in (acq.RUNNING, acq.SINGLE)
         connected = state not in (acq.DISCONNECTED, acq.CONNECTING)
-        self.btn_run.setText("Stop" if state == acq.RUNNING else "Run")
-        self.btn_run.setProperty("variant", "stop" if state == acq.RUNNING else "run")
+        self.btn_run.setText("Stop" if running else "Run")
+        self.btn_run.setProperty("variant", "stop" if running else "run")
         repolish(self.btn_run)
-        self.btn_run.setIcon(th.icon("stop" if state == acq.RUNNING else "play", "#ffffff"))
+        self.btn_run.setIcon(th.icon("stop" if running else "play", "#ffffff"))
         for w in (self.btn_run, self.btn_single, self.btn_record):
             w.setEnabled(connected and not getattr(self, "_deep_busy", False))
         self.btn_deep.setEnabled(state == acq.STOPPED and not getattr(self, "_deep_busy", False))
@@ -431,7 +433,7 @@ class MainWindow(QMainWindow):
     # ======================================================= acquisition
 
     def _toggle_run(self) -> None:
-        if self.worker.state == acq.RUNNING:
+        if self.worker.state in (acq.RUNNING, acq.SINGLE):  # also cancels a pending single shot
             self.worker.cmd_stop()
         elif self.worker_connected():
             self.worker.cmd_run()
@@ -466,6 +468,10 @@ class MainWindow(QMainWindow):
                     self.lbl_fps.setText(f"{(len(self._frame_times) - 1) / span:.1f} frames/s")
 
     def _update_measurements(self) -> None:
+        # time-limited recordings must also end when no frames arrive (Normal mode, Stop)
+        if self.recorder is not None and getattr(self, "_record_deadline", None) and \
+                time.monotonic() > self._record_deadline + 0.5:
+            self._finish_recording()
         if self.latest is None:
             self.meas_panel.update_measurements({})
             return
@@ -491,6 +497,12 @@ class MainWindow(QMainWindow):
         cfg = self.cfg.copy()
         for p in self._config_panels:
             p.write_config(cfg)
+        # a probe change rescales the channel's volts; keep the trigger level on
+        # the same BNC voltage (i.e. the same place on the signal)
+        src = {SRC_CH1: 1, SRC_CH2: 2}.get(cfg.trigger.source)
+        if src and cfg.ch(src).probe != self.cfg.ch(src).probe and cfg.trigger.level == self.cfg.trigger.level:
+            cfg.trigger.level *= cfg.ch(src).probe / self.cfg.ch(src).probe
+            self.trigger_panel.set_config(cfg)
         self.cfg = cfg
         self.h_panel.set_enabled_count(len(cfg.enabled_channels()))
         self.trigger_panel._src_scale = (cfg.ch(1).scale if cfg.trigger.source == SRC_CH1
@@ -500,12 +512,12 @@ class MainWindow(QMainWindow):
         self._apply_debounce.start()
 
     def _send_config(self) -> None:
-        self._inflight += 1
-        self.worker.cmd_apply(self.cfg)
+        self._apply_seq += 1
+        self.worker.cmd_apply(self.cfg, self._apply_seq)
 
-    def _on_config_applied(self, eff: ScopeConfig) -> None:
-        self._inflight = max(0, self._inflight - 1)
-        if self._inflight == 0 and not self._apply_debounce.isActive():
+    def _on_config_applied(self, eff: ScopeConfig, seq: int = 0) -> None:
+        # only adopt the scope's values once it has caught up with our newest request
+        if seq >= self._apply_seq and not self._apply_debounce.isActive():
             self.cfg = eff
             self._sync_panels(eff)
             self.view.set_config(eff)
@@ -521,8 +533,9 @@ class MainWindow(QMainWindow):
     def _on_wheel(self, steps: int, mods) -> None:
         if mods & Qt.ShiftModifier:
             n = self.view.active_channel
-            self.ch_panels[n].vdiv.step(-steps)
-        else:
+            if self.ch_panels[n].vdiv.isEnabled():
+                self.ch_panels[n].vdiv.step(-steps)
+        elif self.h_panel.tdiv.isEnabled():  # locked while recording
             self.h_panel.tdiv.step(-steps)
 
     def _trigger_fifty(self) -> None:
@@ -645,6 +658,7 @@ class MainWindow(QMainWindow):
                 return
             _, nf, ns = self._record_limit
             self.recorder = storage.FrameRecorder(max_frames=nf, max_seconds=ns)
+            self._record_deadline = time.monotonic() + ns if ns else None
             for p in (self.ch_panels[1], self.ch_panels[2], self.h_panel):
                 p.set_record_locked(True)
             self.btn_presets.setEnabled(False)
@@ -704,12 +718,12 @@ class MainWindow(QMainWindow):
     def fetch_deep(self) -> None:
         if self.worker.state != acq.STOPPED or self._deep_busy:
             return
-        chans = self.cfg.enabled_channels() or [1]
-        secs = (9.5 if getattr(self.worker.scope, "_last_cmd", "") == "single" else 4.7) * len(chans)
+        n_ch = max(1, len(self.cfg.enabled_channels()))
+        secs = (9.5 if getattr(self.worker.scope, "_last_cmd", "") == "single" else 4.7) * n_ch
         self._deep_busy = True
         self._on_state(self.worker.state)
         self.view.set_center_message(f"Downloading deep memory… (≈{secs:.0f} s)")
-        self.worker.cmd_fetch_deep(chans)
+        self.worker.cmd_fetch_deep(None)  # channels of the acquisition in memory
 
     def _on_deep_progress(self, got: int, total: int) -> None:
         pct = 100 * got / max(1, total)
@@ -755,5 +769,10 @@ class MainWindow(QMainWindow):
                 v.close()
             except RuntimeError:
                 pass
-        self.worker.shutdown()
+        self.statusBar().showMessage("Closing…")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.worker.shutdown()  # cancels long operations, then waits for the thread
+        finally:
+            QApplication.restoreOverrideCursor()
         super().closeEvent(ev)

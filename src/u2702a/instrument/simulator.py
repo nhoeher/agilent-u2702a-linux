@@ -61,10 +61,11 @@ class SimulatedScope(ScopeBase):
         self._noise = noise
         self._state = "stop"  # stop | run | single
         self._last_cmd = "stop"
+        self._last_frame = None
         self._last = 0.0
         self.connected = False
 
-    def connect(self, progress: Callable[[str], None] | None = None) -> None:
+    def connect(self, progress: Callable[[str], None] | None = None, cancel=None) -> None:
         self.connected = True
         if progress:
             progress(f"Connected: {self.idn}")
@@ -171,7 +172,8 @@ class SimulatedScope(ScopeBase):
 
     def fetch(self):
         if self._state == "stop":
-            return None
+            # like the firmware: the last record is repeated once stopped
+            return self._last_frame if self._last_cmd == "single" else None
         now = time.monotonic()
         if now - self._last < self._frame_interval():
             return None
@@ -181,7 +183,8 @@ class SimulatedScope(ScopeBase):
         self._last = now
         if self._state == "single":
             self._state = "stop"
-        return build_frame(payload, self.config, time.time())
+        self._last_frame = build_frame(payload, self.config, time.time())
+        return self._last_frame
 
     @property
     def running(self) -> bool:

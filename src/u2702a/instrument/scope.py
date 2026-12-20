@@ -59,7 +59,7 @@ class ScopeBase:
         self.config = ScopeConfig()
 
     # lifecycle
-    def connect(self, progress: Callable[[str], None] | None = None) -> None: ...
+    def connect(self, progress: Callable[[str], None] | None = None, cancel=None) -> None: ...
     def close(self) -> None: ...
 
     # configuration
@@ -127,6 +127,10 @@ def config_commands(old: ScopeConfig | None, new: ScopeConfig) -> list[str]:
         cmds.append(f"TRIGGER:SWEEP {tr.sweep}")
     if full or tr.holdoff != otr.holdoff:
         cmds.append(f"TRIGGER:HOLDOFF {fmt(tr.holdoff)}")
+    if full or tr.coupling != otr.coupling:
+        cmds.append(f"TRIGGER:EDGE:COUPLING {tr.coupling}")
+    if full or tr.noise_reject != otr.noise_reject:
+        cmds.append(f"TRIGGER:NREJECT {1 if tr.noise_reject else 0}")
     return cmds
 
 
@@ -152,14 +156,16 @@ class U2702A(ScopeBase):
         self.tmc = None
         self._applied: ScopeConfig | None = None
         self._last_cmd = "stop"
+        # configuration in effect for the data currently in acquisition memory
+        self._acq_config = self.config.copy()
 
     # -- lifecycle --
 
-    def connect(self, progress: Callable[[str], None] | None = None) -> None:
+    def connect(self, progress: Callable[[str], None] | None = None, cancel=None) -> None:
         from ..transport.modeswitch import open_usbtmc_device
         from ..transport.usbtmc import UsbtmcDevice
 
-        dev = open_usbtmc_device(self._want_serial, progress=progress)
+        dev = open_usbtmc_device(self._want_serial, progress=progress, cancel=cancel)
         self.tmc = UsbtmcDevice(dev, timeout_ms=self._timeout_ms)
         self.tmc.clear()
         self.idn = self.tmc.query("*IDN?")
@@ -202,6 +208,10 @@ class U2702A(ScopeBase):
 
     # -- configuration --
 
+    def invalidate(self) -> None:
+        """Forget what the instrument is known to have (after a failed apply)."""
+        self._applied = None
+
     def apply(self, cfg: ScopeConfig, full: bool = False) -> ScopeConfig:
         cfg = _clamp_config(cfg)
         cmds = config_commands(None if (full or self._applied is None) else self._applied, cfg)
@@ -212,19 +222,26 @@ class U2702A(ScopeBase):
             cfg = self._read_back(cfg, cmds)
         self._applied = cfg.copy()
         self.config = cfg.copy()
+        if self._last_cmd == "run":
+            self._acq_config = cfg.copy()
         return cfg
 
     def _read_back(self, cfg: ScopeConfig, cmds: list[str]) -> ScopeConfig:
         """Query values the instrument may have coerced; convert back to probe-tip."""
         cfg = cfg.copy()
         touched = " ".join(cmds)
+        src = {SRC_CH1: 1, SRC_CH2: 2}.get(cfg.trigger.source)
         for n in (1, 2):
             ch = cfg.ch(n)
-            if f"CHANNEL{n}:SCALE" in touched:
+            scale_touched = f"CHANNEL{n}:SCALE" in touched
+            if scale_touched:
                 v = self._query_float(f"CHANNEL{n}:SCALE?")
                 if v:
                     ch.scale = v * ch.probe
-            if f"CHANNEL{n}:OFFSET" in touched:
+            # the offset range depends on V/div: re-read it whenever either changed
+            if f"CHANNEL{n}:OFFSET" in touched or scale_touched:
+                if n == src:
+                    touched += " TRIGGER:EDGE:LEVEL"  # level limits follow the source range
                 v = self._query_float(f"CHANNEL{n}:OFFSET?")
                 if v is not None:
                     ch.offset = v * ch.probe
@@ -247,6 +264,7 @@ class U2702A(ScopeBase):
     def run(self) -> None:
         self._write(":RUN")
         self._last_cmd = "run"
+        self._acq_config = self.config.copy()
 
     def stop(self) -> None:
         self._write(":STOP")
@@ -255,6 +273,7 @@ class U2702A(ScopeBase):
     def single(self) -> None:
         self._write(":SINGLE")
         self._last_cmd = "single"
+        self._acq_config = self.config.copy()
 
     def fetch_deep(self, channels=None, progress=None) -> DeepRecord:
         """Download the deep memory with ``:WAVEFORM:RECALL? CHANn,16M|32M``.
@@ -268,15 +287,17 @@ class U2702A(ScopeBase):
         from ..transport.usbtmc import parse_ieee_block
 
         single = self._last_cmd == "single"
-        n_total = tables.DEEP_POINTS_SINGLE if single else tables.DEEP_POINTS_STOP
+        n_expect = tables.DEEP_POINTS_SINGLE if single else tables.DEEP_POINTS_STOP
         size = "32M" if single else "16M"
         if not single:
             # the scope may still be filling its memory right after :STOP
             t_end = time.monotonic() + 30
             while self.tmc.query(":WAVEFORM:TRIGGER?").strip() == "1" and time.monotonic() < t_end:
                 time.sleep(0.05)
-        cfg = self.config.copy()
-        chans = channels or cfg.enabled_channels() or [1]
+        # use the settings the data was acquired with (settings may have been
+        # changed while stopped; the memory still holds the old acquisition)
+        cfg = self._acq_config.copy()
+        chans = [n for n in (channels or cfg.enabled_channels()) if cfg.ch(n).enabled] or cfg.enabled_channels() or [1]
         trim = tables.DEEP_TRIM
         # The display record of the same acquisition is our time reference
         # (the deep record's trigger is near, but not always at, its centre).
@@ -287,10 +308,11 @@ class U2702A(ScopeBase):
             self._write(f":WAVEFORM:RECALL? CHAN{n},{size}")
             cb = None
             if progress:
-                cb = lambda got, tot, k=k: progress(k * n_total + got, len(chans) * n_total)
-            data = self.tmc.read_raw(max_size=n_total + 64, timeout_ms=120_000, progress=cb)
+                cb = lambda got, tot, k=k: progress(k * n_expect + got, len(chans) * n_expect)
+            data = self.tmc.read_raw(max_size=n_expect + 64, timeout_ms=120_000, progress=cb)
             payload = parse_ieee_block(data)
-            if len(payload) < n_total + 2:
+            n_total = len(payload) - 2
+            if n_total < 4 * trim:
                 raise ScopeError(f"short deep-memory record ({len(payload)} bytes)")
             status = payload[0] | payload[1] << 8
             raw[n] = np.frombuffer(payload, dtype=np.uint8, count=n_total, offset=2)[trim:-trim].copy()
@@ -320,6 +342,7 @@ class U2702A(ScopeBase):
             try:
                 payload = self.tmc.query_block("WAV:DATA?", max_size=WAV_MAX_SIZE, timeout_ms=2000)
             except Exception:  # noqa: BLE001
+                self.tmc.clear()
                 return None
             if len(payload) > 2:
                 try:
@@ -340,33 +363,34 @@ class U2702A(ScopeBase):
 def locate_deep_trigger(raw: dict, cfg: ScopeConfig, fs: float, expected: float, display, status: int):
     """Best estimate of the deep-record index of the trigger point.
 
-    1. coarse: match the display record of the same acquisition (if the deep
-       record is oversampled relative to it);
-    2. fine: snap to the trigger-level crossing of the trigger source channel.
-    Returns (index or None, refined: bool).
+    1. coarse: match the display record of the same acquisition (only when the
+       deep record is oversampled relative to it and the match is unambiguous);
+    2. fine: snap to the trigger-level crossing of the trigger-source channel
+       near the coarse estimate, or else right at the nominal centre.
+    Returns ``(index, True)`` when the position is confirmed, else ``(None, False)``
+    (caller keeps the nominal centre).
     """
     src = {SRC_CH1: 1, SRC_CH2: 2}.get(cfg.trigger.source)
-    est, refined = expected, False
+    coarse, factor = None, 0.0
     if display is not None:
         n = src if src in raw and src in display.raw else next((c for c in raw if c in display.raw), None)
-        if n is not None:
+        if n is not None and display.sample_interval > 0:
             factor = fs * display.sample_interval
             n_en = max(1, len(cfg.enabled_channels()))
             disp_ti = tables.trigger_index(cfg.timebase.scale, n_en) - cfg.timebase.position / display.sample_interval
-            got = align_deep_to_display(raw[n], display.raw[n], factor, disp_ti, expected)
-            if got is not None:
-                est, refined = got, True
-                window = 2.5 * factor
-            else:
-                window = 16
-        else:
-            window = 16
-    else:
-        window = 16
-    if src in raw and not status & STATUS_AUTO_BIT:
-        ch = cfg.ch(src)
-        level_code = (cfg.trigger.level - ch.offset) / ch.scale * CODES_PER_DIV + CODE_CENTER
-        x = find_crossing_near(raw[src], est, max(window, 16), level_code, cfg.trigger.slope == SLOPE_RISING)
+            coarse = align_deep_to_display(raw[n], display.raw[n], factor, disp_ti, expected)
+    can_snap = src in raw and not status & STATUS_AUTO_BIT
+    if not can_snap:
+        # EXT trigger / source not downloaded / auto-triggered: trust an unambiguous match only
+        return (coarse, True) if coarse is not None else (None, False)
+    ch = cfg.ch(src)
+    level_code = (cfg.trigger.level - ch.offset) / ch.scale * CODES_PER_DIV + CODE_CENTER
+    rising = cfg.trigger.slope == SLOPE_RISING
+    if coarse is not None:
+        x = find_crossing_near(raw[src], coarse, max(2.5 * factor, 16), level_code, rising)
         if x is not None:
             return x, True
-    return (est if refined else None), refined
+    x = find_crossing_near(raw[src], expected, 16, level_code, rising)
+    if x is not None:
+        return x, True
+    return None, False

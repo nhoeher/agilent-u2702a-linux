@@ -57,6 +57,14 @@ def list_scopes() -> list[tuple[str, int, str | None]]:
     return out
 
 
+def scope_present() -> bool:
+    """Cheap check (no device I/O) whether any U2701A/U2702A is attached."""
+    for pid in (PID_BOOT, PID_USBTMC):
+        if usb.core.find(idVendor=VID_AGILENT, idProduct=pid) is not None:
+            return True
+    return False
+
+
 def _find(pid: int, serial: str | None) -> usb.core.Device | None:
     for dev in usb.core.find(find_all=True, idVendor=VID_AGILENT, idProduct=pid) or []:
         if serial is None or _serial(dev) == serial:
@@ -81,6 +89,7 @@ def open_usbtmc_device(
     serial: str | None = None,
     wait_s: float = 25.0,
     progress: Callable[[str], None] | None = None,
+    cancel: Callable[[], None] | None = None,
 ) -> usb.core.Device:
     """Return the pyusb device of a scope in USBTMC mode, switching it first if needed."""
 
@@ -114,6 +123,8 @@ def open_usbtmc_device(
 
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
+        if cancel:
+            cancel()  # raises to abort
         time.sleep(0.5)
         dev = _find(PID_USBTMC, sn)
         if dev is not None:

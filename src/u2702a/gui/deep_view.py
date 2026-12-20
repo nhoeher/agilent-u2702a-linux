@@ -379,7 +379,15 @@ class DeepViewer(QMainWindow):
                                     f"{' (single)' if rec.single else ''}")
         self.pill_channels = Pill("", "idle")
         self.pill_channels.setToolTip("Recorded channels")
-        for p in (self.pill_span, self.pill_points, self.pill_rate, self.pill_record, self.pill_channels):
+        aligned = getattr(rec, "trigger_aligned", False)
+        self.pill_trigger = Pill("t=0 at trigger" if aligned else "t=0 approx.", "ok" if aligned else "warn")
+        self.pill_trigger.setToolTip(
+            "The time axis was aligned to the trigger edge found in the data."
+            if aligned else
+            "The trigger position could not be confirmed from the data (e.g. EXT trigger,\n"
+            "auto-triggered record or a periodic signal); t = 0 may be off by a few µs.")
+        for p in (self.pill_span, self.pill_points, self.pill_rate, self.pill_record, self.pill_channels,
+                  self.pill_trigger):
             tb.addWidget(p)
 
     def _build_statusbar(self) -> None:

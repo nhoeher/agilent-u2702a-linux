@@ -29,7 +29,7 @@ u2702a-scope = "u2702a.gui.app:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"u2702a.gui" = ["icons/*.svg"]
+"u2702a.gui" = ["icons/*.svg", "assets/*.svg"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

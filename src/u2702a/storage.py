@@ -14,7 +14,8 @@ import numpy as np
 
 from . import __version__
 from .instrument import waveform
-from .instrument.model import DeepRecord, Frame, ScopeConfig
+from .instrument.model import (COUPLINGS, SLOPES, SWEEPS, TRIG_COUPLINGS, TRIGGER_SOURCES,
+                              DeepRecord, Frame, ScopeConfig)
 
 SOFTWARE = f"u2702a-scope {__version__}"
 PRESET_FORMAT = "u2702a-preset"
@@ -142,9 +143,18 @@ def _check_config(cfg: ScopeConfig) -> None:
             raise ValueError(f"channel {i}: scale/offset/probe must be numbers")
         if not (ch.scale > 0 and ch.probe > 0):
             raise ValueError(f"channel {i}: scale and probe must be positive")
+        if ch.coupling not in COUPLINGS:
+            raise ValueError(f"channel {i}: invalid coupling {ch.coupling!r}")
     tb = cfg.timebase
     if not (_is_number(tb.scale) and _is_number(tb.position)) or not tb.scale > 0:
         raise ValueError("timebase: scale must be a positive number, position a number")
+    tr = cfg.trigger
+    for name, value, allowed in (("source", tr.source, TRIGGER_SOURCES), ("slope", tr.slope, SLOPES),
+                                 ("sweep", tr.sweep, SWEEPS), ("coupling", tr.coupling, TRIG_COUPLINGS)):
+        if value not in allowed:
+            raise ValueError(f"trigger: invalid {name} {value!r}")
+    if not (_is_number(tr.level) and _is_number(tr.holdoff)):
+        raise ValueError("trigger: level/holdoff must be numbers")
 
 
 def load_preset(path: str | Path) -> ScopeConfig:
@@ -325,7 +335,7 @@ class FrameRecorder:
         arrays: dict[str, np.ndarray] = {
             "t": np.asarray(first.t, dtype=np.float64),
             "timestamps": np.asarray(self._timestamps, dtype=np.float64),
-            "status": np.asarray(self._status, dtype=np.uint8),
+            "status": np.asarray(self._status, dtype=np.uint16),
             "auto_triggered": np.asarray(self._auto, dtype=bool),
         }
         for n in self._channels:
@@ -378,6 +388,7 @@ def deep_metadata(rec: DeepRecord, idn: str = "") -> dict:
         "points": int(rec.n_points),
         "single": bool(rec.single),
         "status": int(rec.status),
+        "trigger_aligned": bool(getattr(rec, "trigger_aligned", False)),
         "config": rec.config.to_dict(),
         "scale": {str(n): float(rec.scale[n]) for n in channels},
         "offset": {str(n): float(rec.offset[n]) for n in channels},
@@ -434,6 +445,7 @@ def load_deep_npz(path: str | Path) -> DeepRecord:
         timestamp=float(ts or 0.0),
         single=bool(meta.get("single", False)),
         status=int(meta.get("status", 0)),
+        trigger_aligned=bool(meta.get("trigger_aligned", False)),
     )
 
 

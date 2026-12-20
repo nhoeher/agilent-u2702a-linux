@@ -333,7 +333,7 @@ def test_recorder_save_npz_round_trip(tmp_path):
     np.testing.assert_array_equal(arrays["t"], frames[0].t)
     assert arrays["timestamps"].shape == (6,) and arrays["timestamps"].dtype == np.float64
     np.testing.assert_allclose(arrays["timestamps"], [2000.0 + 0.25 * i for i in range(6)])
-    assert arrays["status"].shape == (6,) and arrays["status"].dtype == np.uint8
+    assert arrays["status"].shape == (6,) and arrays["status"].dtype == np.uint16
     assert arrays["status"].tolist() == [0, 1, 0, 1, 0, 1]
     assert arrays["auto_triggered"].dtype == bool
     assert arrays["auto_triggered"].tolist() == [False, True, False, True, False, True]

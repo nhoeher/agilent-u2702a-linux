@@ -169,6 +169,10 @@ def test_config_commands_full_and_diff():
     new.timebase.scale = 2e-3
     cmds = config_commands(cfg, new)
     assert "TIM:SCAL 2.000000E-03" in cmds and "TIMEBASE:POS 0.000000E+00" in cmds
+    new2 = new.copy()
+    new2.trigger.coupling, new2.trigger.noise_reject = "HFR", True
+    assert config_commands(new, new2) == ["TRIGGER:EDGE:COUPLING HFR", "TRIGGER:NREJECT 1"]
+    assert "TRIGGER:EDGE:COUPLING DC" in full and "TRIGGER:NREJECT 0" in full
 
 
 def test_align_deep_to_display_finds_offset():
@@ -214,3 +218,57 @@ def test_driver_implements_the_scope_interface():
     for cls in (U2702A, SimulatedScope):
         for name in ("connect", "close", "apply", "run", "stop", "single", "fetch", "fetch_deep"):
             assert getattr(cls, name) is not getattr(ScopeBase, name, None), f"{cls.__name__}.{name} missing"
+
+
+def _square_at(n, period, edge, rng):
+    """Square wave (codes 82/185 + noise) with a rising edge exactly at index ``edge``."""
+    i = np.arange(n)
+    x = np.where(np.mod((i - edge) / period, 1.0) < 0.5, 185, 82).astype(float)
+    return np.clip(x + rng.normal(0, 1, n), 0, 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize("factor,offset", [(40.0, 2281), (40.0, -1024), (800.0, 2281), (800.0, 0), (80.0, 1024)])
+def test_align_deep_handles_known_offsets(factor, offset):
+    from u2702a.instrument.waveform import align_deep_to_display
+
+    rng = np.random.default_rng(1)
+    n = 2_000_000
+    nominal = n // 2
+    true = nominal + offset
+    deep = _square_at(n, 500_000, true, rng)  # 1 kHz at 500 MSa/s
+    k = np.arange(1256) - 629.3
+    disp = deep[np.rint(true + k * factor).astype(int)]
+    est = align_deep_to_display(deep, disp, factor, 629.3, nominal)
+    # coarse resolution is about one display sample; the crossing snap refines it
+    assert est is not None and abs(est - true) <= factor
+    from u2702a.instrument.waveform import find_crossing_near
+
+    x = find_crossing_near(deep, est, 2.5 * factor, 133, rising=True)
+    assert x is not None and abs(x - true) < 1.5
+
+
+def test_align_deep_refuses_periodic_ambiguity():
+    from u2702a.instrument.waveform import align_deep_to_display
+
+    rng = np.random.default_rng(2)
+    n, factor = 2_000_000, 800.0
+    true = n // 2 + 2281
+    deep = _square_at(n, 5000, true, rng)  # 100 kHz: period << search window
+    disp = deep[np.rint(true + (np.arange(1256) - 629.3) * factor).astype(int)]
+    assert align_deep_to_display(deep, disp, factor, 629.3, n // 2) is None
+
+
+def test_locate_deep_trigger_falls_back_to_nominal():
+    from u2702a.instrument.model import ScopeConfig
+    from u2702a.instrument.scope import locate_deep_trigger
+
+    cfg = ScopeConfig()  # CH1 source, rising, level 0 V at 1 V/div -> code 128
+    n = 200_000
+    codes = np.full(n, 100, np.uint8)
+    codes[n // 2:] = 160  # edge exactly at the nominal centre
+    idx, ok = locate_deep_trigger({1: codes}, cfg, 500e6, n // 2 - 0.5, None, 0)
+    assert ok and abs(idx - (n // 2 - 1 + 28 / 60)) < 1e-9
+    flat = np.full(n, 100, np.uint8)
+    assert locate_deep_trigger({1: flat}, cfg, 500e6, n // 2, None, 0) == (None, False)
+    # auto-triggered record without display match: not aligned
+    assert locate_deep_trigger({1: codes}, cfg, 500e6, n // 2, None, 1) == (None, False)

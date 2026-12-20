@@ -39,6 +39,9 @@ SWEEP_AUTO = "AUTO"
 SWEEP_NORMAL = "NORM"
 SWEEPS = (SWEEP_AUTO, SWEEP_NORMAL)
 
+# trigger path coupling: DC, AC, low-frequency reject, high-frequency reject
+TRIG_COUPLINGS = ("DC", "AC", "LFR", "HFR")
+
 PROBE_FACTORS = (1.0, 10.0, 100.0)
 
 N_CHANNELS = 2
@@ -77,6 +80,8 @@ class TriggerConfig:
     level: float = 0.0  # V at probe tip of the source channel (EXT: V at EXT input)
     sweep: str = SWEEP_AUTO
     holdoff: float = 60e-9  # s (instrument minimum)
+    coupling: str = "DC"  # trigger path coupling (TRIG_COUPLINGS); HFR suppresses ringing/noise
+    noise_reject: bool = False  # adds hysteresis to the trigger comparator
 
 
 @dataclass

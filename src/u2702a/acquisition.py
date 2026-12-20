@@ -37,9 +37,13 @@ POLL_SLEEP_S = 0.003
 MAX_CONSECUTIVE_ERRORS = 3
 
 
+class Cancelled(Exception):
+    """A long operation was aborted because the worker is shutting down."""
+
+
 class AcquisitionWorker(QThread):
     frameReady = Signal(object)  # Frame
-    configApplied = Signal(object)  # effective ScopeConfig
+    configApplied = Signal(object, int)  # effective ScopeConfig, sequence number of the request
     stateChanged = Signal(str)
     triggerStatus = Signal(str)
     connected = Signal(str)  # IDN
@@ -55,6 +59,8 @@ class AcquisitionWorker(QThread):
         self._factory = scope_factory
         self._q: queue.Queue = queue.Queue()
         self._pending_cfg: ScopeConfig | None = None
+        self._pending_seq = 0  # sequence number of the newest config request
+        self._applied_seq = 0  # sequence number reflected by self._config
         self._cfg_lock = threading.Lock()
         self._quit = False
         self.scope: ScopeBase | None = None
@@ -77,10 +83,16 @@ class AcquisitionWorker(QThread):
     def cmd_disconnect(self) -> None:
         self._q.put(("disconnect", None))
 
-    def cmd_apply(self, cfg: ScopeConfig) -> None:
-        """Queue a configuration; rapid successive calls are coalesced."""
+    def cmd_apply(self, cfg: ScopeConfig, seq: int = 0) -> None:
+        """Queue a configuration; rapid successive calls are coalesced.
+
+        Every request is answered by ``configApplied(effective_cfg, seq)`` with the
+        sequence number of the newest request reflected (also when coalesced,
+        disconnected or failed), so the GUI knows when it is in sync.
+        """
         with self._cfg_lock:
             self._pending_cfg = cfg.copy()
+            self._pending_seq = max(self._pending_seq, seq)
         self._q.put(("apply", None))
 
     def cmd_run(self) -> None:
@@ -96,10 +108,17 @@ class AcquisitionWorker(QThread):
         """Download the deep memory (only while stopped). Emits deepProgress/deepReady."""
         self._q.put(("deep", channels))
 
-    def shutdown(self, timeout_ms: int = 3000) -> None:
+    def shutdown(self, timeout_ms: int | None = None) -> bool:
+        """Stop the thread. Long operations (deep download, boot-mode wait) are
+        cancelled; I/O is bounded by USB timeouts, so by default we wait until
+        the thread has really finished (destroying a running QThread aborts)."""
         self._quit = True
         self._q.put(("quit", None))
-        self.wait(timeout_ms)
+        return self.wait() if timeout_ms is None else self.wait(timeout_ms)
+
+    def _check_cancel(self) -> None:
+        if self._quit:
+            raise Cancelled()
 
     # ------------------------------------------------------------- internals
 
@@ -140,6 +159,10 @@ class AcquisitionWorker(QThread):
                     with self._cfg_lock:
                         if self._pending_cfg is not None:
                             self._config, self._pending_cfg = self._pending_cfg, None
+                        self._applied_seq = self._pending_seq
+                    self.configApplied.emit(self._config.copy(), self._applied_seq)
+                elif cmd == "deep":
+                    self.deepFailed.emit("Not connected.")
                 return
             elif cmd == "apply":
                 self._do_apply()
@@ -161,6 +184,8 @@ class AcquisitionWorker(QThread):
                 self._set_trig(TRIG_WAIT)
             elif cmd == "deep":
                 self._do_deep(arg)
+            if cmd in ("run", "stop", "single"):
+                self._errors = 0
         except Exception as e:  # noqa: BLE001
             self._on_io_error(e, context=cmd)
 
@@ -170,23 +195,39 @@ class AcquisitionWorker(QThread):
         self._set_state(CONNECTING)
         if cfg is not None:
             self._config = cfg.copy()
+        scope = None
         try:
             scope = self._factory()
-            scope.connect(progress=self.message.emit)
+            try:
+                scope.connect(progress=self.message.emit, cancel=self._check_cancel)
+            except TypeError:  # scope implementation without cancel support
+                scope.connect(progress=self.message.emit)
             self.scope = scope
             self.message.emit("Applying settings…")
+            with self._cfg_lock:  # a newer request may have arrived meanwhile
+                if self._pending_cfg is not None:
+                    self._config, self._pending_cfg = self._pending_cfg, None
+                self._applied_seq = self._pending_seq
             eff = scope.apply(self._config, full=True)
             self._config = eff
             self._errors = 0
             self.connected.emit(scope.idn)
-            self.configApplied.emit(eff)
+            self.configApplied.emit(eff, self._applied_seq)
             self._set_state(STOPPED)
             if autorun:
                 self._handle("run", None)
             else:
                 scope.stop()
         except Exception as e:  # noqa: BLE001
-            log.exception("connect failed")
+            if isinstance(e, Cancelled):
+                log.info("connect cancelled")
+            else:
+                log.exception("connect failed")
+            if scope is not None:
+                try:
+                    scope.close()
+                except Exception:  # noqa: BLE001
+                    pass
             self.scope = None
             self._set_state(DISCONNECTED)
             self.error.emit(f"Connection failed: {e}")
@@ -212,11 +253,24 @@ class AcquisitionWorker(QThread):
     def _do_apply(self) -> None:
         with self._cfg_lock:
             cfg, self._pending_cfg = self._pending_cfg, None
-        if cfg is None:
+            seq = self._pending_seq
+        if cfg is None:  # coalesced into an earlier apply: just confirm
+            self.configApplied.emit(self._config.copy(), self._applied_seq)
             return
-        eff = self.scope.apply(cfg)
+        try:
+            eff = self.scope.apply(cfg)
+        except Exception:
+            # some commands may have reached the scope: force a full resend next
+            # time and tell the GUI which configuration is (still) known.
+            if hasattr(self.scope, "invalidate"):
+                self.scope.invalidate()
+            self._applied_seq = seq
+            self.configApplied.emit(self._config.copy(), seq)
+            raise
         self._config = eff
-        self.configApplied.emit(eff)
+        self._applied_seq = seq
+        self._errors = 0
+        self.configApplied.emit(eff, seq)
         if self.state in (RUNNING, SINGLE) and not self.scope.simulated:
             # a record captured with the old settings may still be queued
             self._discard = 1
@@ -263,17 +317,30 @@ class AcquisitionWorker(QThread):
             self.deepFailed.emit("Stop the acquisition (or take a single shot) first.")
             return
         self.message.emit("Downloading deep memory…")
+
+        def progress(got: int, tot: int) -> None:
+            self._check_cancel()
+            self.deepProgress.emit(got, tot)
+
         try:
-            rec = self.scope.fetch_deep(channels, progress=lambda got, tot: self.deepProgress.emit(got, tot))
+            rec = self.scope.fetch_deep(channels, progress=progress)
         except Exception as e:  # noqa: BLE001
-            log.exception("deep memory download failed")
-            self.deepFailed.emit(str(e))
-            if self.scope is not None and getattr(self.scope, "tmc", None) is not None:
+            if isinstance(e, Cancelled):
+                self.deepFailed.emit("Cancelled.")
+            else:
+                log.exception("deep memory download failed")
+                self.deepFailed.emit(str(e))
+            if _is_device_gone(e):
+                self.error.emit("Scope disconnected")
+                self._do_disconnect("device lost")
+            elif self.scope is not None and getattr(self.scope, "tmc", None) is not None:
                 try:
                     self.scope.tmc.clear()
+                    self.scope.tmc.drain()
                 except Exception:  # noqa: BLE001
                     pass
             return
+        self._errors = 0
         self.deepReady.emit(rec)
 
     def _on_io_error(self, e: Exception, context: str) -> None:

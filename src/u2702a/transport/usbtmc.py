@@ -311,7 +311,7 @@ class UsbtmcDevice:
                 if st[0] == STATUS_PENDING:
                     if len(st) > 1 and st[1] & 0x01:  # bmClear.D0: bulk-in FIFO has data
                         try:
-                            self.ep_in.read(self.max_packet * 8, timeout=100)
+                            self.ep_in.read(CHUNK, timeout=200)
                         except usb.core.USBError:
                             pass
                     time.sleep(0.01)
@@ -328,10 +328,16 @@ class UsbtmcDevice:
         except usb.core.USBError:
             return False
 
-    def drain(self) -> None:
-        """Discard anything pending on bulk-in (best effort)."""
-        for _ in range(8):
+    def drain(self, max_bytes: int = 64 << 20) -> int:
+        """Discard anything pending on bulk-in (e.g. the rest of an aborted
+        multi-MB transfer). Returns the number of bytes discarded."""
+        total = 0
+        while total < max_bytes:
             try:
-                self.ep_in.read(self.max_packet * 16, timeout=50)
+                got = len(self.ep_in.read(CHUNK, timeout=200))
             except usb.core.USBError:
-                return
+                break
+            total += got
+            if got == 0:
+                break
+        return total

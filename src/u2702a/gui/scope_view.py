@@ -259,9 +259,9 @@ class ScopeView(pg.PlotWidget):
         self._draw_frame(frame)
 
     def _draw_frame(self, frame: Frame) -> None:
-        # Use the *frame's* timebase so x positions are right even if the
-        # display config changed after acquisition; vertical uses current
-        # config so offsets/scales update instantly (codes are re-mapped).
+        # Frames carry absolute times and volts, so they are simply mapped
+        # through the *current* display settings (changes show instantly;
+        # a frame acquired with other settings is still drawn correctly).
         ftb = frame.config.timebase
         x = (frame.t - self.cfg.timebase.position) / self.cfg.timebase.scale if ftb.scale else frame.t
         for n in (1, 2):

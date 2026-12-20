@@ -51,7 +51,8 @@ def split_payload(payload: bytes) -> tuple[int, np.ndarray, np.ndarray]:
     if len(payload) < FULL_PAYLOAD:
         raise ValueError(f"unexpected waveform payload length {len(payload)}")
     arr = np.frombuffer(payload, dtype=np.uint8)
-    return int(arr[0]), arr[2 : 2 + HALF].copy(), arr[2 + HALF : 2 + 2 * HALF].copy()
+    status = int(arr[0]) | int(arr[1]) << 8  # 16-bit little-endian status word
+    return status, arr[2 : 2 + HALF].copy(), arr[2 + HALF : 2 + 2 * HALF].copy()
 
 
 def codes_to_volts(codes: np.ndarray, scale: float, offset: float) -> np.ndarray:
@@ -114,7 +115,8 @@ def build_frame(payload: bytes, cfg: ScopeConfig, timestamp: float | None = None
 
 def make_payload(status: int, half_a: np.ndarray, half_b: np.ndarray) -> bytes:
     """Assemble a payload in instrument format (simulator / tests)."""
-    return bytes([status & 0xFF, 0]) + half_a.astype(np.uint8).tobytes() + half_b.astype(np.uint8).tobytes()
+    return (bytes([status & 0xFF, (status >> 8) & 0xFF]) + half_a.astype(np.uint8).tobytes()
+            + half_b.astype(np.uint8).tobytes())
 
 
 # --------------------------------------------------------------------------- deep memory
@@ -142,29 +144,43 @@ def find_crossing_near(codes: np.ndarray, center: float, window: float, level_co
     return float(lo + x[np.argmin(np.abs(lo + x - center))])
 
 
+DEEP_MIN_SEARCH = 4096  # deep samples; covers the observed trigger offsets (+1024, +2281)
+
+
 def align_deep_to_display(deep: np.ndarray, disp: np.ndarray, factor: float, disp_trigger_index: float,
-                          expected: float, max_shift_disp: float = 12.0) -> float | None:
+                          expected: float, min_window: float = DEEP_MIN_SEARCH,
+                          ambiguity: float = 1.25) -> float | None:
     """Locate the trigger in a deep record by matching it against the display
     record of the same acquisition.
 
-    ``factor`` = deep samples per display sample (> 1), ``expected`` = nominal
+    ``factor`` = deep samples per display sample (>= 2), ``expected`` = nominal
     deep index of the trigger. Returns the estimated deep index of the trigger
-    (resolution ~factor/16), or None if the match is ambiguous/impossible.
+    (resolution about one display sample, i.e. ``factor``; refine with
+    :func:`find_crossing_near`), or None if the match is impossible or ambiguous
+    (best match at the edge of the search window, or another, distant lag fits
+    almost as well -- typical for periodic signals).
     """
     if factor < 2 or len(disp) < 16:
         return None
-    w = max_shift_disp * factor
+    w = max(12 * factor, min_window + 2 * factor)
     step = max(1.0, factor / 16)
     lags = np.arange(-w, w + step, step)
     k = np.arange(len(disp)) - disp_trigger_index
-    pos = np.rint(expected + lags[:, None] + k[None, :] * factor).astype(np.int64)
-    valid = (pos >= 0) & (pos < len(deep))
-    if not valid.all(axis=1).any():
-        return None
-    samples = deep[np.clip(pos, 0, len(deep) - 1)].astype(np.float64)
-    err = np.where(valid, (samples - disp[None, :].astype(np.float64)) ** 2, np.nan)
-    sse = np.nanmean(err, axis=1)
-    best = int(np.nanargmin(sse))
-    if not np.isfinite(sse[best]) or np.nanstd(sse) == 0:
-        return None
+    ref = disp.astype(np.float64)
+    sse = np.empty(len(lags))
+    for a in range(0, len(lags), 256):  # bounded memory
+        lg = lags[a:a + 256]
+        pos = np.rint(expected + lg[:, None] + k[None, :] * factor).astype(np.int64)
+        valid = (pos >= 0) & (pos < len(deep))
+        samples = deep[np.clip(pos, 0, len(deep) - 1)].astype(np.float64)
+        err = np.where(valid, (samples - ref[None, :]) ** 2, np.nan)
+        with np.errstate(invalid="ignore"):
+            frac_valid = valid.mean(axis=1)
+            sse[a:a + 256] = np.where(frac_valid > 0.9, np.nanmean(err, axis=1), np.inf)
+    best = int(np.argmin(sse))
+    if not np.isfinite(sse[best]) or best < 2 or best > len(lags) - 3:
+        return None  # nothing usable, or the optimum lies outside the search window
+    far = np.abs(lags - lags[best]) > 2 * factor
+    if far.any() and np.min(sse[far]) < ambiguity * sse[best] + 1.0:
+        return None  # ambiguous (e.g. periodic signal): don't guess
     return float(expected + lags[best])

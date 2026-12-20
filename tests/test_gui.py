@@ -134,3 +134,64 @@ def test_deep_fetch_via_worker(qtbot):
         assert progress and progress[-1][0] == progress[-1][1]
     finally:
         w.shutdown()
+
+
+def test_shutdown_cancels_slow_deep_download(qtbot):
+    """Closing during a long deep download must not leave a running QThread (crash)."""
+    import time as _t
+
+    from u2702a.acquisition import AcquisitionWorker
+    from u2702a.instrument.simulator import SimulatedScope
+
+    class SlowDeep(SimulatedScope):
+        def fetch_deep(self, channels=None, progress=None):
+            for i in range(200):  # ~20 s unless cancelled via the progress callback
+                _t.sleep(0.1)
+                progress(i, 200)
+
+    w = AcquisitionWorker(lambda: SlowDeep(seed=1))
+    failed = []
+    w.deepFailed.connect(failed.append)
+    w.start()
+    w.cmd_connect(autorun=False)
+    qtbot.waitUntil(lambda: w.state == acq.STOPPED, timeout=3000)
+    w.cmd_fetch_deep()
+    _t.sleep(0.3)
+    t0 = _t.monotonic()
+    assert w.shutdown()  # returns True once the thread has finished
+    assert _t.monotonic() - t0 < 3 and not w.isRunning()
+
+
+def test_config_requests_always_answered(qtbot):
+    from u2702a.acquisition import AcquisitionWorker
+    from u2702a.instrument.model import ScopeConfig
+    from u2702a.instrument.simulator import SimulatedScope
+
+    w = AcquisitionWorker(lambda: SimulatedScope(seed=1))
+    seqs = []
+    w.configApplied.connect(lambda cfg, seq: seqs.append(seq))
+    w.start()
+    try:
+        cfg = ScopeConfig()
+        w.cmd_apply(cfg, 1)  # disconnected: still answered
+        w.cmd_apply(cfg, 2)
+        qtbot.waitUntil(lambda: bool(seqs) and max(seqs) == 2, timeout=3000)
+        w.cmd_connect(cfg, autorun=False)
+        for k in range(3, 8):  # coalesced burst while connecting
+            w.cmd_apply(cfg, k)
+        qtbot.waitUntil(lambda: max(seqs) == 7, timeout=5000)
+    finally:
+        w.shutdown()
+
+
+def test_wheel_does_not_change_timebase_while_recording(win, qtbot):
+    from PySide6.QtCore import Qt as _Qt
+
+    qtbot.waitUntil(lambda: win.worker.state == acq.RUNNING, timeout=3000)
+    td = win.h_panel.tdiv.value()
+    win.btn_record.setChecked(True)
+    win._toggle_record()
+    win._on_wheel(1, _Qt.NoModifier)
+    assert win.h_panel.tdiv.value() == td
+    win.recorder = None  # discard without the save dialog
+    win._finish_recording()

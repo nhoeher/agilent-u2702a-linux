@@ -286,11 +286,24 @@ class TriggerPanel(_Panel):
         self.sweep.setToolTip("Auto: free-run when no trigger occurs.  Normal: wait for a trigger.")
         self.add_row("Mode", self.sweep)
 
+        self.coupling = SegmentedControl([("DC", "DC"), ("AC", "AC"), ("LFR", "LF rej"), ("HFR", "HF rej")])
+        self.coupling.setToolTip(
+            "Trigger path coupling (does not affect the displayed signal):\n"
+            "DC – full signal;  AC – level relative to the signal mean;\n"
+            "LF rej – ignore slow drift;  HF rej – low-pass filter the trigger path,\n"
+            "which stops false triggers on ringing/noise (but delays fast edges).")
+        self.add_row("Coupling", self.coupling)
+        self.nrej = Switch("Noise reject")
+        self.nrej.setToolTip("Adds hysteresis to the trigger comparator against noisy edges.")
+        self.add_row("", self.nrej)
+
         self._src_scale = 1.0
         self.source.valueChanged.connect(self._emit)
         self.slope.valueChanged.connect(self._emit)
         self.level.editingFinished.connect(self._emit)
         self.sweep.valueChanged.connect(self._emit)
+        self.coupling.valueChanged.connect(self._emit)
+        self.nrej.toggled.connect(self._emit)
         self.fifty.clicked.connect(self.fiftyPercent.emit)
 
     def set_slope_icons(self, rising, falling) -> None:
@@ -303,6 +316,8 @@ class TriggerPanel(_Panel):
         self.slope.set_value(tr.slope)
         self.level.setValue(tr.level)
         self.sweep.set_value(tr.sweep)
+        self.coupling.set_value(tr.coupling)
+        self.nrej.setChecked(tr.noise_reject)
         if tr.source == SRC_CH1:
             self._src_scale = cfg.ch(1).scale
         elif tr.source == SRC_CH2:
@@ -317,6 +332,8 @@ class TriggerPanel(_Panel):
         tr.slope = self.slope.value()
         tr.level = float(self.level.value())
         tr.sweep = self.sweep.value()
+        tr.coupling = self.coupling.value()
+        tr.noise_reject = self.nrej.isChecked()
 
     def set_status(self, status: str) -> None:
         mapping = {

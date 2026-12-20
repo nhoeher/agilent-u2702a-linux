@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34436A"/>
+      <stop offset="1" stop-color="#161C2B"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0A0E15"/>
+      <stop offset="1" stop-color="#121A28"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5E8BFF" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#5E8BFF" stop-opacity="0.05"/>
+    </linearGradient>
+  </defs>
+  <!-- instrument body -->
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#body)"/>
+  <rect x="11" y="11" width="234" height="234" rx="53" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <!-- screen -->
+  <rect x="30" y="34" width="196" height="150" rx="16" fill="url(#screen)" stroke="#2C3956" stroke-width="2"/>
+  <!-- graticule -->
+  <g stroke="#26324A" stroke-width="2">
+    <path d="M79 36V182M177 36V182M32 71.5H224M32 146.5H224"/>
+  </g>
+  <g stroke="#3A4868" stroke-width="2">
+    <path d="M128 36V182M32 109H224"/>
+  </g>
+  <!-- CH2: sine (cyan) -->
+  <path d="M34 109 C 50 74, 66 74, 82 109 S 114 144, 130 109 S 162 74, 178 109 S 210 144, 222 118"
+        fill="none" stroke="#22C3E6" stroke-opacity="0.22" stroke-width="14" stroke-linecap="round"/>
+  <path d="M34 109 C 50 74, 66 74, 82 109 S 114 144, 130 109 S 162 74, 178 109 S 210 144, 222 118"
+        fill="none" stroke="#22C3E6" stroke-width="6" stroke-linecap="round"/>
+  <!-- CH1: square wave (amber) with soft glow -->
+  <path d="M38 156H70V62H128V156H186V62H218"
+        fill="none" stroke="#F5B700" stroke-opacity="0.25" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M38 156H70V62H128V156H186V62H218"
+        fill="none" stroke="#FFC933" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- trigger marker -->
+  <path d="M120 38h16l-8 10z" fill="#FF5FA2"/>
+  <!-- front panel: two knobs + run lamp -->
+  <circle cx="64" cy="214" r="13" fill="#0E131D" stroke="#5E8BFF" stroke-width="4"/>
+  <path d="M64 205v7" stroke="#5E8BFF" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="108" cy="214" r="13" fill="#0E131D" stroke="#F5B700" stroke-width="4"/>
+  <path d="M114.5 208l-5 5" stroke="#F5B700" stroke-width="4" stroke-linecap="round"/>
+  <rect x="146" y="205" width="64" height="18" rx="9" fill="#1FB37A"/>
+  <circle cx="160" cy="214" r="4.5" fill="#E9FFF5"/>
+</svg>
